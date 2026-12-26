@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -701,6 +703,591 @@ void testWideFrameUsesRetryPath() {
     CHECK(player.drain(std::chrono::milliseconds(2000)));
 }
 
+// Deterministic per-attempt decoder for pinning StreamPlayer's implicit
+// lifecycle transitions while a stream is still opening.
+struct LifecycleControl {
+    struct Plan {
+        bool hold = false;
+        bool wakeOnAbort = false;
+        bool succeed = true;
+    };
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Plan> plans;
+    int nextAttempt = 0;
+    int entered = 0;
+    int inFlight = 0;
+    int maxInFlight = 0;
+    int opened = 0;
+    int closed = 0;
+    int aborts = 0;
+    int releasedUpTo = 0;
+    bool releaseAll = false;
+
+    void release(int count) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (count > releasedUpTo) {
+                releasedUpTo = count;
+            }
+        }
+        cv.notify_all();
+    }
+
+    void releaseEverything() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            releaseAll = true;
+        }
+        cv.notify_all();
+    }
+
+    int getEntered() {
+        std::lock_guard<std::mutex> lock(mu);
+        return entered;
+    }
+
+    int getInFlight() {
+        std::lock_guard<std::mutex> lock(mu);
+        return inFlight;
+    }
+
+    int getMaxInFlight() {
+        std::lock_guard<std::mutex> lock(mu);
+        return maxInFlight;
+    }
+
+    int getOpened() {
+        std::lock_guard<std::mutex> lock(mu);
+        return opened;
+    }
+
+    int getClosed() {
+        std::lock_guard<std::mutex> lock(mu);
+        return closed;
+    }
+
+    int getAborts() {
+        std::lock_guard<std::mutex> lock(mu);
+        return aborts;
+    }
+};
+
+struct ReleaseLifecycleGuard {
+    std::shared_ptr<LifecycleControl> ctrl;
+    ~ReleaseLifecycleGuard() {
+        if (ctrl) {
+            ctrl->releaseEverything();
+        }
+    }
+};
+
+class LifecycleDecoder : public DecoderBackend {
+public:
+    explicit LifecycleDecoder(std::shared_ptr<LifecycleControl> ctrl,
+                              std::string matchSubstring = {})
+        : ctrl_(std::move(ctrl)), match_(std::move(matchSubstring)) {
+        y_.assign(16 * 16, 235);
+        u_.assign(8 * 8, 128);
+        v_.assign(8 * 8, 128);
+    }
+
+    ~LifecycleDecoder() override { close(); }
+
+    bool open(const std::string& url) override {
+        if (!match_.empty() && url.find(match_) == std::string::npos) {
+            if (url.find("right") != std::string::npos) {
+                std::fill(y_.begin(), y_.end(), static_cast<uint8_t>(128));
+                std::fill(u_.begin(), u_.end(), static_cast<uint8_t>(240));
+            }
+            opened_ = true;
+            return true;
+        }
+        tracked_.store(true);
+        LifecycleControl::Plan plan{};
+        int attempt = 0;
+        {
+            std::unique_lock<std::mutex> lock(ctrl_->mu);
+            attempt = ctrl_->nextAttempt++;
+            if (attempt < static_cast<int>(ctrl_->plans.size())) {
+                plan = ctrl_->plans[static_cast<size_t>(attempt)];
+            }
+            ++ctrl_->entered;
+            ++ctrl_->inFlight;
+            if (ctrl_->inFlight > ctrl_->maxInFlight) {
+                ctrl_->maxInFlight = ctrl_->inFlight;
+            }
+            ctrl_->cv.notify_all();
+            if (plan.hold) {
+                ctrl_->cv.wait(lock, [&] {
+                    return ctrl_->releaseAll || attempt < ctrl_->releasedUpTo ||
+                           (plan.wakeOnAbort && aborted_);
+                });
+            }
+            --ctrl_->inFlight;
+            if (plan.succeed) {
+                ++ctrl_->opened;
+                opened_ = true;
+            }
+        }
+        ctrl_->cv.notify_all();
+        return plan.succeed;
+    }
+
+    void close() override {
+        if (!opened_) {
+            return;
+        }
+        opened_ = false;
+        if (tracked_.load()) {
+            std::lock_guard<std::mutex> lock(ctrl_->mu);
+            ++ctrl_->closed;
+            ctrl_->cv.notify_all();
+        }
+    }
+
+    bool isHardware() const override { return false; }
+
+    void abort() override {
+        if (!tracked_.load()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(ctrl_->mu);
+            aborted_ = true;
+            ++ctrl_->aborts;
+        }
+        ctrl_->cv.notify_all();
+    }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_) {
+            return false;
+        }
+        frame = DecodedFrame{};
+        frame.format = FramePixelFormat::Yuv420p;
+        frame.width = 16;
+        frame.height = 16;
+        frame.data[0] = y_.data();
+        frame.data[1] = u_.data();
+        frame.data[2] = v_.data();
+        frame.linesize[0] = 16;
+        frame.linesize[1] = 8;
+        frame.linesize[2] = 8;
+        return true;
+    }
+
+private:
+    std::shared_ptr<LifecycleControl> ctrl_;
+    std::string match_;
+    std::atomic<bool> tracked_{false};
+    bool opened_ = false;
+    bool aborted_ = false;
+    std::vector<uint8_t> y_;
+    std::vector<uint8_t> u_;
+    std::vector<uint8_t> v_;
+};
+
+// Lifecycle 1: While a stream is opening, a restart retires the worker onto
+// the reaper, the replacement waits while that id is still on the reaper, and
+// appliedGeneration stays behind so the restart remains pending until reaped.
+void testLifecycleRestartWaitsOnReaper() {
+    const Rgb8 leftColor = yuv601ToRgb(235, 128, 128);
+    auto ctrl = std::make_shared<LifecycleControl>();
+    ctrl->plans = {
+        {true, false, true},   // attempt 0: holds in open(), ignores abort()
+        {false, false, true},  // attempt 1: replacement succeeds
+    };
+    ReleaseLifecycleGuard guard{ctrl};
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    StreamPlayer player(
+        streams, renderer,
+        [ctrl]() -> std::unique_ptr<DecoderBackend> { return std::make_unique<LifecycleDecoder>(ctrl); },
+        32, 16);
+    CHECK(player.init());
+    CHECK(streams.addStream("cam", "http://example/cam.ts"));
+    CHECK(until([&] {
+        player.tick(true);
+        return ctrl->getEntered() == 1 && ctrl->getInFlight() == 1;
+    }));
+    CHECK(renderer.framesPresented() == 0);
+
+    CHECK(streams.restartStream("cam"));
+    for (int i = 0; i < 10; ++i) {
+        CHECK(player.tick(true) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctrl->getAborts() == 1);
+    CHECK(ctrl->getEntered() == 1);
+    CHECK(ctrl->getInFlight() == 1);
+    CHECK(ctrl->getMaxInFlight() == 1);
+    CHECK(renderer.framesPresented() == 0);
+
+    // Releasing the retired worker lets reapFinished() join and close it; the
+    // pending restart then starts the replacement without another restart call.
+    ctrl->release(1);
+    CHECK(until([&] {
+        player.tick(true);
+        return renderer.framesPresented() >= 1;
+    }));
+    for (int i = 0; i < 10; ++i) {
+        player.tick(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctrl->getEntered() == 2);
+    CHECK(ctrl->getOpened() == 2);
+    CHECK(ctrl->getClosed() == 1);
+    CHECK(ctrl->getMaxInFlight() == 1);
+    CHECK(same(at(renderer, 8, 8), leftColor));
+
+    player.closeAll();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(ctrl->getClosed() == 2);
+}
+
+// Lifecycle 2: A generation change skips the 1s backoff wait after an open
+// failure.
+void testLifecycleGenerationSkipsBackoff() {
+    const Rgb8 leftColor = yuv601ToRgb(235, 128, 128);
+    auto ctrl = std::make_shared<LifecycleControl>();
+    ctrl->plans = {
+        {false, false, false},  // attempt 0: fails open -> enters 1s backoff
+        {false, false, true},   // attempt 1: succeeds on restart
+    };
+    ReleaseLifecycleGuard guard{ctrl};
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    StreamPlayer player(
+        streams, renderer,
+        [ctrl]() -> std::unique_ptr<DecoderBackend> { return std::make_unique<LifecycleDecoder>(ctrl); },
+        32, 16);
+    CHECK(player.init());
+    CHECK(streams.addStream("cam", "http://example/cam.ts"));
+    CHECK(until([&] {
+        player.tick(true);
+        return ctrl->getEntered() == 1 && ctrl->getInFlight() == 0;
+    }));
+    const auto failedAt = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+        CHECK(player.tick(true) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctrl->getEntered() == 1);
+    CHECK(renderer.framesPresented() == 0);
+
+    CHECK(streams.restartStream("cam"));
+    CHECK(until([&] {
+        player.tick(true);
+        return renderer.framesPresented() >= 1;
+    }));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - failedAt)
+                               .count();
+    CHECK(elapsedMs < 500);
+    CHECK(ctrl->getEntered() == 2);
+    CHECK(ctrl->getOpened() == 1);
+    CHECK(same(at(renderer, 8, 8), leftColor));
+
+    player.closeAll();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+}
+
+// Lifecycle 3: An open that returns false after stop was requested does not
+// record WorkerFail::Open or start backoff (checked both on layout-hide, where
+// the Session persists with unchanged generation/url, and on stop/start).
+void testLifecycleFailedOpenAfterStopNoBackoff() {
+    // Path A: layout-hide retires the opening worker on the same Session.
+    {
+        auto ctrl = std::make_shared<LifecycleControl>();
+        ctrl->plans = {
+            {true, true, false},   // attempt 0: blocks until abort(), then fails open
+            {false, false, true},  // attempt 1: opens immediately when unhidden
+        };
+        ReleaseLifecycleGuard guard{ctrl};
+        StreamManager streams;
+        SoftwareRenderer renderer;
+        StreamPlayer player(
+            streams, renderer,
+            [ctrl]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<LifecycleDecoder>(ctrl, "cam");
+            },
+            32, 16);
+        CHECK(player.init());
+        CHECK(streams.addStream("left", "http://example/left.ts"));
+        CHECK(streams.addStream("cam", "http://example/cam.ts"));
+
+        std::string err;
+        int64_t reopenMs = -1;
+        {
+            std::ostringstream captured;
+            struct RestoreCerr {
+                std::streambuf* old;
+                ~RestoreCerr() { std::cerr.rdbuf(old); }
+            } restore{std::cerr.rdbuf(captured.rdbuf())};
+
+            CHECK(until([&] {
+                player.tick(true);
+                return ctrl->getEntered() == 1 && ctrl->getInFlight() == 1;
+            }));
+            // Hide "cam" (index 1) with 1x1 layout -> requestStop + abort() while opening.
+            CHECK(streams.setLayout("1x1"));
+            player.tick(true);
+            CHECK(until([&] {
+                player.tick(true);
+                return ctrl->getInFlight() == 0;
+            }));
+            CHECK(ctrl->getAborts() == 1);
+            // Re-expose "cam" with unchanged restartGeneration (0) and URL.
+            const auto unhidAt = std::chrono::steady_clock::now();
+            CHECK(streams.setLayout("2x2"));
+            CHECK(until([&] {
+                player.tick(true);
+                return ctrl->getEntered() == 2 && ctrl->getOpened() == 1;
+            }));
+            reopenMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - unhidAt)
+                           .count();
+            err = captured.str();
+        }
+        CHECK(reopenMs >= 0 && reopenMs < 500);
+        CHECK(countNeedle(err, "open failed for cam") == 0);
+        player.closeAll();
+        CHECK(player.drain(std::chrono::milliseconds(2000)));
+    }
+
+    // Path B: tick(false) stops while opening, open() returns false, tick(true)
+    // resumes immediately without backoff or an "open failed" log.
+    {
+        auto ctrl = std::make_shared<LifecycleControl>();
+        ctrl->plans = {
+            {true, true, false},   // attempt 0: blocks until abort(), then fails open
+            {false, false, true},  // attempt 1: opens immediately on resume
+        };
+        ReleaseLifecycleGuard guard{ctrl};
+        StreamManager streams;
+        SoftwareRenderer renderer;
+        StreamPlayer player(
+            streams, renderer,
+            [ctrl]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<LifecycleDecoder>(ctrl);
+            },
+            32, 16);
+        CHECK(player.init());
+        CHECK(streams.addStream("cam", "http://example/cam.ts"));
+
+        std::string err;
+        int64_t resumeMs = -1;
+        {
+            std::ostringstream captured;
+            struct RestoreCerr {
+                std::streambuf* old;
+                ~RestoreCerr() { std::cerr.rdbuf(old); }
+            } restore{std::cerr.rdbuf(captured.rdbuf())};
+
+            CHECK(until([&] {
+                player.tick(true);
+                return ctrl->getEntered() == 1 && ctrl->getInFlight() == 1;
+            }));
+            CHECK(player.tick(false) == 0);
+            CHECK(until([&] {
+                player.tick(false);
+                return ctrl->getInFlight() == 0;
+            }));
+            CHECK(ctrl->getAborts() == 1);
+            const auto resumedAt = std::chrono::steady_clock::now();
+            CHECK(until([&] {
+                player.tick(true);
+                return renderer.framesPresented() >= 1;
+            }));
+            resumeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - resumedAt)
+                           .count();
+            err = captured.str();
+        }
+        CHECK(resumeMs >= 0 && resumeMs < 500);
+        CHECK(ctrl->getEntered() == 2);
+        CHECK(ctrl->getOpened() == 1);
+        CHECK(countNeedle(err, "open failed for cam") == 0);
+        player.closeAll();
+        CHECK(player.drain(std::chrono::milliseconds(2000)));
+    }
+}
+
+// Lifecycle 4: Several restarts while a worker is still opening collapse into
+// a single pending generation and one replacement open once the reaper drains.
+void testLifecycleMultipleRestartsCollapse() {
+    const Rgb8 leftColor = yuv601ToRgb(235, 128, 128);
+    auto ctrl = std::make_shared<LifecycleControl>();
+    ctrl->plans = {
+        {true, false, false},  // attempt 0: blocked in open()
+        {false, false, true},  // attempt 1: single replacement succeeds
+    };
+    ReleaseLifecycleGuard guard{ctrl};
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    StreamPlayer player(
+        streams, renderer,
+        [ctrl]() -> std::unique_ptr<DecoderBackend> { return std::make_unique<LifecycleDecoder>(ctrl); },
+        32, 16);
+    CHECK(player.init());
+    CHECK(streams.addStream("cam", "http://example/cam.ts"));
+    CHECK(until([&] {
+        player.tick(true);
+        return ctrl->getEntered() == 1 && ctrl->getInFlight() == 1;
+    }));
+
+    for (int i = 0; i < 5; ++i) {
+        CHECK(streams.restartStream("cam"));
+        CHECK(player.tick(true) == 0);
+    }
+    CHECK(streams.list()[0].restartGeneration == 5);
+    CHECK(ctrl->getEntered() == 1);
+    CHECK(ctrl->getInFlight() == 1);
+    CHECK(ctrl->getAborts() == 1);
+
+    ctrl->release(1);
+    CHECK(until([&] {
+        player.tick(true);
+        return renderer.framesPresented() >= 1;
+    }));
+    for (int i = 0; i < 15; ++i) {
+        player.tick(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctrl->getEntered() == 2);
+    CHECK(ctrl->getOpened() == 1);
+    CHECK(ctrl->getMaxInFlight() == 1);
+    CHECK(same(at(renderer, 8, 8), leftColor));
+
+    player.closeAll();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+}
+
+// Lifecycle 5 (player side): MQTT stop (playing -> false) retires every decoder,
+// both already-presenting and still-opening, clears the viewport, and drains
+// cleanly once the opening worker returns.
+void testLifecycleStopRetiresEveryDecoder() {
+    auto readyCtrl = std::make_shared<LifecycleControl>();
+    auto openCtrl = std::make_shared<LifecycleControl>();
+    openCtrl->plans = {
+        {true, false, true},  // still opening when stop arrives
+    };
+    ReleaseLifecycleGuard readyGuard{readyCtrl};
+    ReleaseLifecycleGuard openGuard{openCtrl};
+
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    std::atomic<int> created{0};
+    StreamPlayer player(
+        streams, renderer,
+        [&]() -> std::unique_ptr<DecoderBackend> {
+            class RouterDecoder : public DecoderBackend {
+            public:
+                RouterDecoder(std::shared_ptr<LifecycleControl> r, std::shared_ptr<LifecycleControl> o)
+                    : ready_(std::move(r)), opening_(std::move(o)) {}
+                ~RouterDecoder() override { close(); }
+                bool open(const std::string& url) override {
+                    auto dec = std::make_shared<LifecycleDecoder>(
+                        url.find("opening") != std::string::npos ? opening_ : ready_);
+                    bool abortNow = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        inner_ = dec;
+                        abortNow = abortPending_;
+                    }
+                    if (abortNow) {
+                        dec->abort();
+                    }
+                    return dec->open(url);
+                }
+                void close() override {
+                    std::shared_ptr<LifecycleDecoder> dec;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        dec = inner_;
+                    }
+                    if (dec) {
+                        dec->close();
+                    }
+                }
+                bool isHardware() const override {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    return inner_ && inner_->isHardware();
+                }
+                void abort() override {
+                    std::shared_ptr<LifecycleDecoder> dec;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        abortPending_ = true;
+                        dec = inner_;
+                    }
+                    if (dec) {
+                        dec->abort();
+                    }
+                }
+                bool readFrame(DecodedFrame& f) override {
+                    std::shared_ptr<LifecycleDecoder> dec;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        dec = inner_;
+                    }
+                    return dec && dec->readFrame(f);
+                }
+
+            private:
+                std::shared_ptr<LifecycleControl> ready_;
+                std::shared_ptr<LifecycleControl> opening_;
+                mutable std::mutex mu_;
+                bool abortPending_ = false;
+                std::shared_ptr<LifecycleDecoder> inner_;
+            };
+            created.fetch_add(1);
+            return std::make_unique<RouterDecoder>(readyCtrl, openCtrl);
+        },
+        32, 16);
+    CHECK(player.init());
+
+    bool playing = false;
+    CHECK(executeCommand(streams, playing, "add",
+                         parseFlatJsonObject(R"({"id":"ready","url":"http://example/ready.ts"})"))
+              .ok);
+    CHECK(executeCommand(streams, playing, "add",
+                         parseFlatJsonObject(R"({"id":"opening","url":"http://example/opening.ts"})"))
+              .ok);
+    CHECK(executeCommand(streams, playing, "play", parseFlatJsonObject("{}")).ok);
+    CHECK(playing);
+
+    CHECK(until([&] {
+        player.tick(playing);
+        return renderer.framesPresented() >= 1 && openCtrl->getEntered() == 1 &&
+               openCtrl->getInFlight() == 1;
+    }));
+    CHECK(readyCtrl->getOpened() == 1);
+    CHECK(openCtrl->getInFlight() == 1);
+
+    const auto stopCmd = executeCommand(streams, playing, "stop", parseFlatJsonObject("{}"));
+    CHECK(stopCmd.ok && !playing);
+    CHECK(player.tick(playing) == 0);
+    CHECK(allZero(renderer));
+    CHECK(readyCtrl->getAborts() == 1);
+    CHECK(openCtrl->getAborts() == 1);
+    CHECK(until([&] {
+        player.tick(false);
+        return readyCtrl->getClosed() == 1;
+    }));
+    // Opening worker is still on the reaper until its open() returns.
+    CHECK(!player.drain(std::chrono::milliseconds(30)));
+    CHECK(openCtrl->getInFlight() == 1);
+
+    openCtrl->releaseEverything();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(openCtrl->getClosed() == 1);
+    CHECK(readyCtrl->getClosed() == 1);
+    CHECK(created.load() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -939,6 +1526,11 @@ int main() {
     testRestartDoesNotStackUninterruptibleOpen();
     testNewIdChurnDoesNotStackUninterruptibleOpen();
     testWideFrameUsesRetryPath();
+    testLifecycleRestartWaitsOnReaper();
+    testLifecycleGenerationSkipsBackoff();
+    testLifecycleFailedOpenAfterStopNoBackoff();
+    testLifecycleMultipleRestartsCollapse();
+    testLifecycleStopRetiresEveryDecoder();
 
     if (g_failed != 0) {
         std::cerr << g_failed << " check(s) failed\n";
