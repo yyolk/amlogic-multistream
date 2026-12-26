@@ -1,6 +1,7 @@
 #include "stream_player.h"
 
 #include "layout_engine.h"
+#include "software_renderer.h"
 
 #include <cstdio>
 #include <exception>
@@ -17,35 +18,73 @@ constexpr std::chrono::milliseconds kRetryDelay{1000};
 
 }  // namespace
 
-bool StreamPlayer::copyOwned(const DecodedFrame& src, OwnedFrame& dst) {
-    // Same caps as SoftwareRenderer::present. A wider-than-extent frame used
-    // to copy (stride and height were in range) and then fail every tick.
-    if (!SoftwareRenderer::frameAcceptable(src)) {
-        return false;
-    }
-    const int chromaRows = (src.height + 1) / 2;
-    const int rows[3] = {src.height, chromaRows, chromaRows};
-    OwnedFrame copy;
-    copy.width = src.width;
-    copy.height = src.height;
-    copy.pts = src.pts;
-    copy.time_base_num = src.time_base_num;
-    copy.time_base_den = src.time_base_den;
-    try {
-        for (int i = 0; i < 3; ++i) {
-            const auto bytes = static_cast<size_t>(src.linesize[i]) * static_cast<size_t>(rows[i]);
-            copy.plane[i].assign(src.data[i], src.data[i] + bytes);
-            copy.linesize[i] = src.linesize[i];
+bool StreamPlayer::takeOwned(DecodedFrame&& src, OwnedFrame& dst) {
+    if (src.format == FramePixelFormat::Yuv420p) {
+        // Same caps as SoftwareRenderer::present. A wider-than-extent frame used
+        // to copy (stride and height were in range) and then fail every tick.
+        if (!SoftwareRenderer::frameAcceptable(src)) {
+            return false;
         }
-    } catch (const std::bad_alloc&) {
-        return false;
+        const int chromaRows = (src.height + 1) / 2;
+        const int rows[3] = {src.height, chromaRows, chromaRows};
+        OwnedFrame copy;
+        copy.format = FramePixelFormat::Yuv420p;
+        copy.width = src.width;
+        copy.height = src.height;
+        copy.pts = src.pts;
+        copy.time_base_num = src.time_base_num;
+        copy.time_base_den = src.time_base_den;
+        try {
+            for (int i = 0; i < 3; ++i) {
+                const auto bytes = static_cast<size_t>(src.linesize[i]) * static_cast<size_t>(rows[i]);
+                copy.plane[i].assign(src.data[i], src.data[i] + bytes);
+                copy.linesize[i] = src.linesize[i];
+            }
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        dst = std::move(copy);
+        return true;
     }
-    dst = std::move(copy);
-    return true;
+
+    if (src.format == FramePixelFormat::DrmPrime) {
+        if (src.width <= 0 || src.height <= 0 || !src.hold ||
+            src.drm.num_planes < 1 || src.drm.num_planes > DrmPrimeDesc::kMaxPlanes) {
+            return false;
+        }
+        OwnedFrame moved;
+        moved.format = FramePixelFormat::DrmPrime;
+        moved.width = src.width;
+        moved.height = src.height;
+        moved.pts = src.pts;
+        moved.time_base_num = src.time_base_num;
+        moved.time_base_den = src.time_base_den;
+        moved.drm = src.drm;
+        moved.hold = std::move(src.hold);
+        dst = std::move(moved);
+        return true;
+    }
+
+    if (src.format == FramePixelFormat::SelfPresented) {
+        if (src.width <= 0 || src.height <= 0) {
+            return false;
+        }
+        OwnedFrame meta;
+        meta.format = FramePixelFormat::SelfPresented;
+        meta.width = src.width;
+        meta.height = src.height;
+        meta.pts = src.pts;
+        meta.time_base_num = src.time_base_num;
+        meta.time_base_den = src.time_base_den;
+        dst = std::move(meta);
+        return true;
+    }
+
+    return false;
 }
 
 StreamPlayer::StreamPlayer(StreamManager& streams,
-                           SoftwareRenderer& renderer,
+                           Renderer& renderer,
                            DecoderFactory factory,
                            int viewportWidth,
                            int viewportHeight)
@@ -83,10 +122,14 @@ bool StreamPlayer::init() {
         return false;
     }
     std::cout << "StreamPlayer viewport " << width_ << "x" << height_;
-    if (renderer_.ppmDirectory().empty()) {
-        std::cout << " ppm=off\n";
+    if (const auto* sw = dynamic_cast<const SoftwareRenderer*>(&renderer_)) {
+        if (sw->ppmDirectory().empty()) {
+            std::cout << " ppm=off\n";
+        } else {
+            std::cout << " ppm=" << sw->ppmDirectory() << "\n";
+        }
     } else {
-        std::cout << " ppm=" << renderer_.ppmDirectory() << "\n";
+        std::cout << "\n";
     }
     return true;
 }
@@ -181,12 +224,32 @@ int StreamPlayer::busyRetiredCount() const {
 
 void StreamPlayer::sessionLoop(Worker* worker, const std::string& id, const std::string& url) {
     DecoderBackend* decoder = worker->decoder.get();
+    struct QuiesceOnExit {
+        Worker* worker = nullptr;
+        DecoderBackend* decoder = nullptr;
+        ~QuiesceOnExit() {
+            if (worker) {
+                std::lock_guard<std::mutex> lock(worker->mu);
+                if (worker->stop) {
+                    worker->frame = OwnedFrame{};
+                    worker->frameReady = false;
+                }
+            }
+            if (decoder) {
+                try {
+                    decoder->quiesce();
+                } catch (...) {
+                }
+            }
+        }
+    } quiesceGuard{worker, decoder};
+
     const bool opened = decoder != nullptr && decoder->open(url);
-    const bool hardware = opened && decoder->isHardware();
-    if (!opened || hardware) {
+    const bool rejected = opened && !renderer_.accepts(decoder->outputFormat());
+    if (!opened || rejected) {
         std::lock_guard<std::mutex> lock(worker->mu);
         if (!worker->stop) {
-            worker->failed = hardware ? WorkerFail::Hardware : WorkerFail::Open;
+            worker->failed = rejected ? WorkerFail::Hardware : WorkerFail::Open;
         }
         worker->cv.notify_all();
         return;
@@ -211,8 +274,8 @@ void StreamPlayer::sessionLoop(Worker* worker, const std::string& id, const std:
 
         DecodedFrame frame;
         const bool got = decoder->readFrame(frame);
-        OwnedFrame copy;
-        const bool copied = got && copyOwned(frame, copy);
+        OwnedFrame owned;
+        const bool copied = got && takeOwned(std::move(frame), owned);
         {
             std::lock_guard<std::mutex> lock(worker->mu);
             if (worker->stop) {
@@ -223,7 +286,7 @@ void StreamPlayer::sessionLoop(Worker* worker, const std::string& id, const std:
                 worker->cv.notify_all();
                 return;
             }
-            worker->frame = std::move(copy);
+            worker->frame = std::move(owned);
             worker->frameReady = true;
         }
         worker->cv.notify_all();
@@ -524,6 +587,7 @@ int StreamPlayer::tick(bool playing) {
         session.backoff = true;
         session.retryAfter = std::chrono::steady_clock::now() + kRetryDelay;
     }
+    renderer_.commit();
     reapFinished();
     return presented;
 }

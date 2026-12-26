@@ -85,6 +85,10 @@ public:
 
     bool isHardware() const override { return stats_->hardware.load(); }
 
+    FramePixelFormat outputFormat() const override {
+        return stats_->hardware.load() ? FramePixelFormat::DrmPrime : FramePixelFormat::Yuv420p;
+    }
+
     bool readFrame(DecodedFrame& frame) override {
         if (!opened_) {
             return false;
@@ -1288,6 +1292,484 @@ void testLifecycleStopRetiresEveryDecoder() {
     CHECK(created.load() == 2);
 }
 
+// Appendix A.1 / A.5: a decoder that opens and reads frames cleanly, honors
+// abort(), and then wedges inside quiesce() (stand-in for a hung codec_close).
+// The other tile must keep presenting on the tick thread, quiesce() must run
+// on the worker thread (never tick), close() must wait for quiesce(), restart
+// and churn must obey A3/F3 caps, drain() must return false, and exitIfBusy()
+// must _exit within its deadline.
+struct QuiesceGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release = false;
+    std::atomic<int> quiesceEntered{0};
+    std::atomic<int> quiesceDone{0};
+    std::atomic<int> quiesceOnTickThread{0};
+    std::atomic<int> closeBeforeQuiesceDone{0};
+    std::atomic<int> closed{0};
+    std::atomic<int> opened{0};
+    std::atomic<int> fastPresented{0};
+    std::thread::id tickThreadId;
+
+    void unblock() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            release = true;
+        }
+        cv.notify_all();
+    }
+};
+
+class QuiescingStallDecoder : public DecoderBackend {
+public:
+    explicit QuiescingStallDecoder(std::shared_ptr<QuiesceGate> gate)
+        : gate_(std::move(gate)) {
+        y_.assign(16 * 16, 235);
+        u_.assign(8 * 8, 128);
+        v_.assign(8 * 8, 128);
+    }
+
+    bool open(const std::string& url) override {
+        stallQuiesce_ = (url.find("quiesce-stall") != std::string::npos);
+        opened_ = true;
+        gate_->opened.fetch_add(1);
+        return true;
+    }
+
+    void abort() override { aborted_.store(true, std::memory_order_release); }
+
+    void quiesce() override {
+        if (!opened_ || quiesced_) {
+            return;
+        }
+        if (std::this_thread::get_id() == gate_->tickThreadId) {
+            gate_->quiesceOnTickThread.fetch_add(1);
+        }
+        if (stallQuiesce_) {
+            gate_->quiesceEntered.fetch_add(1);
+            std::unique_lock<std::mutex> lock(gate_->mu);
+            gate_->cv.wait(lock, [&] { return gate_->release; });
+            gate_->quiesceDone.fetch_add(1);
+        }
+        quiesced_ = true;
+    }
+
+    void close() override {
+        if (!opened_) {
+            return;
+        }
+        if (stallQuiesce_ && !quiesced_) {
+            gate_->closeBeforeQuiesceDone.fetch_add(1);
+        }
+        opened_ = false;
+        gate_->closed.fetch_add(1);
+    }
+
+    bool isHardware() const override { return false; }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_ || aborted_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        frame = DecodedFrame{};
+        frame.format = FramePixelFormat::Yuv420p;
+        frame.width = 16;
+        frame.height = 16;
+        frame.data[0] = y_.data();
+        frame.data[1] = u_.data();
+        frame.data[2] = v_.data();
+        frame.linesize[0] = 16;
+        frame.linesize[1] = 8;
+        frame.linesize[2] = 8;
+        return true;
+    }
+
+private:
+    std::shared_ptr<QuiesceGate> gate_;
+    std::atomic<bool> aborted_{false};
+    bool stallQuiesce_ = false;
+    bool opened_ = false;
+    bool quiesced_ = false;
+    std::vector<uint8_t> y_;
+    std::vector<uint8_t> u_;
+    std::vector<uint8_t> v_;
+};
+
+void testQuiescingStallAndReaper() {
+    // 1. Tile A wedges in quiesce() on restart/remove; tile B keeps presenting,
+    //    quiesce() runs off tick thread, close() waits until quiesce() returns,
+    //    A3 blocks same-id restart while retired worker is stuck in quiesce().
+    {
+        auto gate = std::make_shared<QuiesceGate>();
+        gate->tickThreadId = std::this_thread::get_id();
+        StreamManager streams;
+        SoftwareRenderer renderer;
+        StreamPlayer player(
+            streams, renderer,
+            [gate]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<QuiescingStallDecoder>(gate);
+            },
+            32, 16);
+        CHECK(player.init());
+        CHECK(streams.addStream("a", "http://example/quiesce-stall"));
+        CHECK(streams.addStream("b", "http://example/healthy"));
+        CHECK(pump(player, 2) == 2);
+        const int opensBefore = gate->opened.load();
+
+        // Restart A -> retires A's worker -> enters quiesce() and wedges.
+        CHECK(streams.restartStream("a"));
+        CHECK(until([&] {
+            player.tick(true);
+            return gate->quiesceEntered.load() == 1;
+        }));
+        CHECK(gate->quiesceOnTickThread.load() == 0);
+        CHECK(gate->closeBeforeQuiesceDone.load() == 0);
+        CHECK(gate->closed.load() == 0);
+
+        // Tile B must keep presenting while A is stuck in quiesce(), and A must
+        // not spawn a replacement worker while its retired worker is busy (A3).
+        const int presentedBefore = renderer.framesPresented();
+        CHECK(until([&] {
+            player.tick(true);
+            return renderer.framesPresented() >= presentedBefore + 5;
+        }));
+        CHECK(gate->opened.load() == opensBefore);
+        CHECK(!player.drain(std::chrono::milliseconds(40)));
+
+        // Unblock quiesce(): worker finishes, reapFinished joins & calls close(),
+        // then A's pending restart opens cleanly.
+        gate->unblock();
+        CHECK(until([&] {
+            player.tick(true);
+            return gate->closed.load() == 1 && gate->opened.load() == opensBefore + 1;
+        }));
+        CHECK(gate->quiesceOnTickThread.load() == 0);
+        CHECK(gate->closeBeforeQuiesceDone.load() == 0);
+        CHECK(gate->quiesceDone.load() == 1);
+    }
+
+    // 2. F3 cap: kMaxBusyRetired distinct ids stuck in quiesce() stop new opens
+    //    while an already-open healthy tile keeps presenting.
+    {
+        auto gate = std::make_shared<QuiesceGate>();
+        gate->tickThreadId = std::this_thread::get_id();
+        StreamManager streams;
+        SoftwareRenderer renderer;
+        StreamPlayer player(
+            streams, renderer,
+            [gate]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<QuiescingStallDecoder>(gate);
+            },
+            64, 64);
+        CHECK(player.init());
+        CHECK(streams.addStream("keep", "http://example/healthy"));
+        CHECK(pump(player, 1) == 1);
+
+        for (int i = 0; i < StreamPlayer::kMaxBusyRetired; ++i) {
+            const std::string id = "q" + std::to_string(i);
+            CHECK(streams.addStream(id, "http://example/quiesce-stall"));
+            CHECK(until([&] {
+                player.tick(true);
+                return gate->opened.load() >= i + 2;
+            }));
+            CHECK(streams.removeStream(id));
+            CHECK(until([&] {
+                player.tick(true);
+                return gate->quiesceEntered.load() >= i + 1;
+            }));
+        }
+        const int opensAtCap = gate->opened.load();
+        CHECK(streams.addStream("blocked-new", "http://example/healthy"));
+        const int presentedBefore = renderer.framesPresented();
+        CHECK(until([&] {
+            player.tick(true);
+            return renderer.framesPresented() >= presentedBefore + 5;
+        }));
+        CHECK(gate->opened.load() == opensAtCap);
+
+        gate->unblock();
+        CHECK(until([&] {
+            player.tick(true);
+            return gate->opened.load() == opensAtCap + 1;
+        }));
+    }
+
+    // 3. exitIfBusy() in a forked child with a worker stuck in quiesce() must
+    //    _exit(0) within its deadline rather than blocking in ~StreamPlayer.
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            auto gate = std::make_shared<QuiesceGate>();
+            gate->tickThreadId = std::this_thread::get_id();
+            StreamManager streams;
+            SoftwareRenderer renderer;
+            StreamPlayer player(
+                streams, renderer,
+                [gate]() -> std::unique_ptr<DecoderBackend> {
+                    return std::make_unique<QuiescingStallDecoder>(gate);
+                },
+                32, 16);
+            if (!player.init() || !streams.addStream("q", "http://example/quiesce-stall")) {
+                _exit(2);
+            }
+            if (pump(player, 1) < 1) {
+                _exit(3);
+            }
+            player.closeAll();
+            until([&] { return gate->quiesceEntered.load() >= 1; }, 1000);
+            player.exitIfBusy(std::chrono::milliseconds(150), 0);
+            _exit(4);
+        }
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count();
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(elapsedMs < 1500);
+    }
+}
+
+class AcceptingRenderer : public Renderer {
+public:
+    explicit AcceptingRenderer(FramePixelFormat accepted) : accepted_(accepted) {}
+
+    bool init(int viewportWidth, int viewportHeight) override {
+        if (viewportWidth <= 0 || viewportHeight <= 0) {
+            return false;
+        }
+        ready_ = true;
+        return true;
+    }
+
+    bool accepts(FramePixelFormat format) const override { return format == accepted_; }
+
+    bool present(const DecodedFrame& frame, const LayoutEngine::Rect& dest) override {
+        if (!ready_ || frame.format != accepted_) {
+            return false;
+        }
+        lastWidth_ = frame.width;
+        lastHeight_ = frame.height;
+        lastPts_ = frame.pts;
+        lastDest_ = dest;
+        if (frame.format == FramePixelFormat::DrmPrime) {
+            if (!frame.hold || frame.hold.use_count() < 2) {
+                return false;
+            }
+            retained_ = frame.hold;
+        }
+        ++presented_;
+        return true;
+    }
+
+    void commit() override { ++commits_; }
+
+    void clearViewport() override {
+        retained_.reset();
+        ++clears_;
+    }
+
+    void shutdown() override {
+        retained_.reset();
+        ready_ = false;
+    }
+
+    int presented() const { return presented_; }
+    int commits() const { return commits_; }
+    int clears() const { return clears_; }
+    int lastWidth() const { return lastWidth_; }
+    int lastHeight() const { return lastHeight_; }
+    int64_t lastPts() const { return lastPts_; }
+    LayoutEngine::Rect lastDest() const { return lastDest_; }
+
+private:
+    FramePixelFormat accepted_;
+    bool ready_ = false;
+    std::shared_ptr<const void> retained_;
+    int presented_ = 0;
+    int commits_ = 0;
+    int clears_ = 0;
+    int lastWidth_ = 0;
+    int lastHeight_ = 0;
+    int64_t lastPts_ = kDecodedFrameNoPts;
+    LayoutEngine::Rect lastDest_{};
+};
+
+struct FormatDecoderStats {
+    std::atomic<int> opened{0};
+    std::atomic<int> quiesced{0};
+    std::atomic<int> quiesceOnWorker{0};
+    std::atomic<int> closed{0};
+    std::atomic<int> closeAfterQuiesce{0};
+    std::atomic<int> tokensCreated{0};
+    std::atomic<int> tokensReleased{0};
+    std::thread::id tickThreadId;
+};
+
+class FormatTestDecoder : public DecoderBackend {
+public:
+    FormatTestDecoder(FramePixelFormat fmt, std::shared_ptr<FormatDecoderStats> stats)
+        : fmt_(fmt), stats_(std::move(stats)) {}
+
+    bool open(const std::string&) override {
+        opened_ = true;
+        stats_->opened.fetch_add(1);
+        return true;
+    }
+
+    void abort() override { aborted_.store(true, std::memory_order_release); }
+
+    void quiesce() override {
+        if (!opened_ || quiesced_) {
+            return;
+        }
+        quiesced_ = true;
+        stats_->quiesced.fetch_add(1);
+        if (std::this_thread::get_id() != stats_->tickThreadId) {
+            stats_->quiesceOnWorker.fetch_add(1);
+        }
+    }
+
+    void close() override {
+        if (!opened_) {
+            return;
+        }
+        if (quiesced_) {
+            stats_->closeAfterQuiesce.fetch_add(1);
+        }
+        opened_ = false;
+        stats_->closed.fetch_add(1);
+    }
+
+    bool isHardware() const override { return true; }
+    FramePixelFormat outputFormat() const override { return fmt_; }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_ || aborted_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        frame = DecodedFrame{};
+        frame.format = fmt_;
+        frame.width = 1920;
+        frame.height = 1080;
+        frame.pts = ++pts_;
+        frame.time_base_num = 1;
+        frame.time_base_den = 90000;
+        if (fmt_ == FramePixelFormat::DrmPrime) {
+            frame.drm.num_planes = 1;
+            frame.drm.fd[0] = 42;
+            frame.drm.pitch[0] = 1920;
+            frame.drm.buffer_id = static_cast<uint64_t>(pts_);
+            stats_->tokensCreated.fetch_add(1);
+            auto stats = stats_;
+            frame.hold = std::shared_ptr<const void>(
+                new int(1), [stats](const void* p) {
+                    delete static_cast<const int*>(p);
+                    stats->tokensReleased.fetch_add(1);
+                });
+        }
+        return true;
+    }
+
+private:
+    FramePixelFormat fmt_;
+    std::shared_ptr<FormatDecoderStats> stats_;
+    std::atomic<bool> aborted_{false};
+    bool opened_ = false;
+    bool quiesced_ = false;
+    int64_t pts_ = 0;
+};
+
+void testDrmPrimeAndSelfPresentedRendererContract() {
+    // 1. DrmPrime accepted by AcceptingRenderer(DrmPrime): token moves without
+    //    copy, present() sees use_count >= 2, commit() runs once per tick,
+    //    quiesce() runs on worker before close() on tick, and stopping drops
+    //    every token.
+    {
+        auto stats = std::make_shared<FormatDecoderStats>();
+        stats->tickThreadId = std::this_thread::get_id();
+        StreamManager streams;
+        AcceptingRenderer renderer(FramePixelFormat::DrmPrime);
+        StreamPlayer player(
+            streams, renderer,
+            [stats]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<FormatTestDecoder>(FramePixelFormat::DrmPrime, stats);
+            },
+            1920, 1080);
+        CHECK(player.init());
+        CHECK(streams.addStream("hw", "http://example/hw.ts"));
+        CHECK(pump(player, 1) == 1);
+        CHECK(renderer.presented() >= 1);
+        CHECK(renderer.commits() >= 1);
+        CHECK(renderer.lastWidth() == 1920 && renderer.lastHeight() == 1080);
+
+        // Stop playback: retires worker, clears viewport, drops all tokens.
+        CHECK(player.tick(false) == 0);
+        CHECK(player.drain(std::chrono::milliseconds(2000)));
+        CHECK(stats->quiesced.load() == 1);
+        CHECK(stats->quiesceOnWorker.load() == 1);
+        CHECK(stats->closed.load() == 1);
+        CHECK(stats->closeAfterQuiesce.load() == 1);
+        CHECK(stats->tokensCreated.load() >= 1);
+        CHECK(stats->tokensReleased.load() == stats->tokensCreated.load());
+    }
+
+    // 2. SelfPresented refused by SoftwareRenderer (default accepts() is
+    //    Yuv420p only), accepted by AcceptingRenderer(SelfPresented).
+    {
+        auto stats = std::make_shared<FormatDecoderStats>();
+        stats->tickThreadId = std::this_thread::get_id();
+        StreamManager streams;
+        SoftwareRenderer swRenderer;
+        StreamPlayer player(
+            streams, swRenderer,
+            [stats]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<FormatTestDecoder>(FramePixelFormat::SelfPresented, stats);
+            },
+            32, 16);
+        CHECK(player.init());
+        CHECK(streams.addStream("sp", "http://example/sp.ts"));
+        CHECK(until([&] {
+            player.tick(true);
+            return stats->closed.load() == 1;
+        }));
+        CHECK(swRenderer.framesPresented() == 0);
+        CHECK(stats->quiesced.load() == 1);
+        CHECK(stats->quiesceOnWorker.load() == 1);
+        CHECK(stats->closeAfterQuiesce.load() == 1);
+    }
+
+    {
+        auto stats = std::make_shared<FormatDecoderStats>();
+        stats->tickThreadId = std::this_thread::get_id();
+        StreamManager streams;
+        AcceptingRenderer renderer(FramePixelFormat::SelfPresented);
+        StreamPlayer player(
+            streams, renderer,
+            [stats]() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<FormatTestDecoder>(FramePixelFormat::SelfPresented, stats);
+            },
+            1920, 1080);
+        CHECK(player.init());
+        CHECK(streams.addStream("sp", "http://example/sp.ts"));
+        CHECK(pump(player, 1) == 1);
+        CHECK(renderer.presented() >= 1);
+        CHECK(renderer.commits() >= 1);
+        CHECK(renderer.lastWidth() == 1920 && renderer.lastHeight() == 1080);
+        CHECK(renderer.lastDest().x == 0 && renderer.lastDest().y == 0);
+        CHECK(renderer.lastDest().width == 1920 && renderer.lastDest().height == 1080);
+
+        player.closeAll();
+        CHECK(player.drain(std::chrono::milliseconds(2000)));
+        CHECK(stats->quiesced.load() == 1);
+        CHECK(stats->quiesceOnWorker.load() == 1);
+        CHECK(stats->closed.load() == 1);
+        CHECK(stats->closeAfterQuiesce.load() == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1531,6 +2013,8 @@ int main() {
     testLifecycleFailedOpenAfterStopNoBackoff();
     testLifecycleMultipleRestartsCollapse();
     testLifecycleStopRetiresEveryDecoder();
+    testQuiescingStallAndReaper();
+    testDrmPrimeAndSelfPresentedRendererContract();
 
     if (g_failed != 0) {
         std::cerr << g_failed << " check(s) failed\n";
