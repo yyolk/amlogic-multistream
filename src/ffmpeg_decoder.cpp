@@ -323,6 +323,19 @@ bool hlsPlaylistHasEndlist(const std::string& text) {
     return false;
 }
 
+// FFmpeg 6.1.1 hls.c: pls->start_seq_no = strtoull(ptr, NULL, 10) (default 0).
+int64_t hlsMediaSequence(const std::string& text) {
+    int64_t seq = 0;
+    size_t pos = 0;
+    std::string line;
+    while (hlsNextLine(text, &pos, &line)) {
+        if (line.compare(0, 22, "#EXT-X-MEDIA-SEQUENCE:") == 0) {
+            seq = static_cast<int64_t>(std::strtoull(line.c_str() + 22, nullptr, 10));
+        }
+    }
+    return seq;
+}
+
 // FFmpeg 6.1.1 hls.c select_cur_seq_no: live_start_index defaults to -3,
 // so a live playlist starts at max(n_segments - 3, 0).
 size_t hlsLiveStartSegIndex(size_t n_segments) {
@@ -422,10 +435,14 @@ bool parseHlsByteRange(const std::string& spec, int64_t* length, bool* has_offse
     *length = n;
     *has_offset = false;
     *offset = 0;
-    if (end != nullptr && *end == '@') {
+    // Match FFmpeg 6.1.1 hls.c: strchr(ptr, '@') finds '@' even after
+    // whitespace (e.g. "N @offset"), and strtoll skips spaces after '@'.
+    const size_t at = s.find('@', static_cast<size_t>(end - s.c_str()));
+    if (at != std::string::npos) {
+        const char* off_start = s.c_str() + at + 1;
         char* off_end = nullptr;
-        const int64_t o = std::strtoll(end + 1, &off_end, 10);
-        if (off_end == end + 1 || o < 0) {
+        const int64_t o = std::strtoll(off_start, &off_end, 10);
+        if (off_end == off_start || o < 0) {
             return false;
         }
         *has_offset = true;
@@ -680,6 +697,10 @@ bool bodyStartsWithId3At(const std::string& body, size_t off) {
 constexpr const char kHlsId3TimestampOwner[] = "com.apple.streaming.transportStreamTimestamp";
 constexpr size_t kHlsId3TimestampOwnerLen = 44;
 
+bool id3IsSynchsafe32(const unsigned char* p) {
+    return ((p[0] | p[1] | p[2] | p[3]) & 0x80) == 0;
+}
+
 uint32_t id3Synchsafe32(const unsigned char* p) {
     return (static_cast<uint32_t>(p[0] & 0x7f) << 21) | (static_cast<uint32_t>(p[1] & 0x7f) << 14) |
            (static_cast<uint32_t>(p[2] & 0x7f) << 7) | static_cast<uint32_t>(p[3] & 0x7f);
@@ -725,6 +746,9 @@ bool bodyMayBeId3Timestamped(const std::string& body) {
         }
         const int ver = p[off + 3];
         const unsigned char tag_flags = p[off + 5];
+        if (!id3IsSynchsafe32(p + off + 6)) {
+            return true;
+        }
         const uint32_t tag_size = id3Synchsafe32(p + off + 6);
         const size_t tag_end = off + 10 + static_cast<size_t>(tag_size);
         if (tag_end > body.size()) {
@@ -756,6 +780,13 @@ bool bodyMayBeId3Timestamped(const std::string& body) {
                 frame_size = (static_cast<uint32_t>(p[i + 3]) << 16) |
                              (static_cast<uint32_t>(p[i + 4]) << 8) | static_cast<uint32_t>(p[i + 5]);
             } else if (ver == 4) {
+                // ID3v2.4 frame sizes must be synchsafe (every byte < 0x80).
+                // FFmpeg 6.1.1 id3v2.c has a workaround for plain v2.3-style
+                // sizes in v2.4 tags, so a non-synchsafe size can make the
+                // frame walks diverge; treat it as uncertain and refuse.
+                if (!id3IsSynchsafe32(p + i + 4)) {
+                    return true;
+                }
                 frame_size = id3Synchsafe32(p + i + 4);
                 flags2 = p[i + 9];
             } else {
@@ -925,9 +956,9 @@ bool playlistWouldNestedId3Probe(const PlaylistPreview& prev, const std::string&
     // sit on a later segment). VOD STREAM-INF variants only need the
     // first segment — fetching a later segment of the unused variant
     // breaks dual-variant selection. Live variants start at
-    // live_start_index (-3), not segment 0. Two or more live siblings
-    // are aligned with highest_cur_seq_no; check every live segment
-    // rather than miss the bumped index.
+    // live_start_index (-3), not segment 0; when a sibling (finished or
+    // live) puts highest_cur_seq_no exactly one ahead, FFmpeg bumps the
+    // live variant forward one segment, handled below.
     if (!segs.empty()) {
         if (depth == 0) {
             for (size_t i = 0; i < segs.size(); ++i) {
@@ -951,11 +982,14 @@ bool playlistWouldNestedId3Probe(const PlaylistPreview& prev, const std::string&
     struct InnerVar {
         std::string resolved;
         PlaylistPreview prev;
+        std::vector<HlsSegmentRef> segs;
         bool live = false;
+        size_t start_idx = 0;
+        int64_t cur_seq_no = 0;
     };
     std::vector<InnerVar> inners;
     inners.reserve(variants.size());
-    int live_siblings = 0;
+    int64_t highest_cur_seq_no = 0;
     for (const std::string& rel : variants) {
         const std::string resolved = resolvePlaylistUrl(base, rel);
         if (resolved.empty() || samePlaylistUrl(resolved, url) ||
@@ -972,25 +1006,31 @@ bool playlistWouldNestedId3Probe(const PlaylistPreview& prev, const std::string&
         InnerVar v;
         v.resolved = resolved;
         v.prev = inner;
-        const std::vector<HlsSegmentRef> inner_segs = hlsMediaSegments(inner.body);
-        v.live = !inner_segs.empty() && !hlsPlaylistHasEndlist(inner.body);
-        if (v.live) {
-            ++live_siblings;
+        v.segs = hlsMediaSegments(inner.body);
+        if (!v.segs.empty()) {
+            v.live = !hlsPlaylistHasEndlist(inner.body);
+            v.start_idx = v.live ? hlsLiveStartSegIndex(v.segs.size()) : 0;
+            const int64_t start_seq = hlsMediaSequence(inner.body);
+            if (start_seq > INT64_MAX - static_cast<int64_t>(v.segs.size())) {
+                return true;
+            }
+            v.cur_seq_no = start_seq + static_cast<int64_t>(v.start_idx);
+            if (v.cur_seq_no > highest_cur_seq_no) {
+                highest_cur_seq_no = v.cur_seq_no;
+            }
         }
         inners.push_back(std::move(v));
     }
     for (InnerVar& v : inners) {
-        if (v.live && live_siblings >= 2) {
-            const std::vector<HlsSegmentRef> inner_segs = hlsMediaSegments(v.prev.body);
-            // highest_cur_seq_no can bump a live sibling onto a later
-            // segment (ID3 on the shorter playlist's index 2). Check
-            // every live segment when more than one live variant exists.
-            for (size_t i = 0; i < inner_segs.size(); ++i) {
-                if (segmentMayBeId3Timestamped(inner_segs[i], !v.prev.final_url.empty() ? v.prev.final_url
-                                                                                       : v.resolved,
-                                             allow_local, cb)) {
-                    return true;
-                }
+        // FFmpeg 6.1.1 hls.c moves a live playlist's start forward one segment
+        // when its start sequence is exactly one behind highest_cur_seq_no
+        // (including finished siblings) and the bumped segment is in bounds.
+        if (v.live && !v.segs.empty() && v.cur_seq_no < highest_cur_seq_no &&
+            static_cast<uint64_t>(highest_cur_seq_no) - static_cast<uint64_t>(v.cur_seq_no) == 1 &&
+            v.start_idx + 1 < v.segs.size()) {
+            const std::string inner_base = !v.prev.final_url.empty() ? v.prev.final_url : v.resolved;
+            if (segmentMayBeId3Timestamped(v.segs[v.start_idx + 1], inner_base, allow_local, cb)) {
+                return true;
             }
         }
         if (playlistWouldNestedId3Probe(v.prev, v.resolved, allow_local, cb, depth + 1, seen)) {

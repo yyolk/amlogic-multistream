@@ -1181,6 +1181,58 @@ std::string id3v23ExtHdrZlibPriv() {
     return tag + ext + frames;
 }
 
+std::string id3v24Frame(const char id[4], const std::string& payload, unsigned char flags2 = 0) {
+    std::string f(10, '\0');
+    std::memcpy(&f[0], id, 4);
+    const std::string sz = id3Synchsafe(static_cast<uint32_t>(payload.size()));
+    std::memcpy(&f[4], sz.data(), 4);
+    f[9] = static_cast<char>(flags2);
+    return f + payload;
+}
+
+std::string id3v24Tag(const std::string& frames) {
+    std::string tag = "ID3";
+    tag.push_back(4);
+    tag.push_back(0);
+    tag.push_back(0);
+    tag += id3Synchsafe(static_cast<uint32_t>(frames.size()));
+    return tag + frames;
+}
+
+// Valid ID3v2.4 timestamp tag matching Apple's alternate-audio sample:
+// synchsafe sizes (tag 0x3f, frame 0x35), flags 00 00, uncompressed PRIV.
+std::string id3v24AppleTimestampTag() {
+    std::string payload("com.apple.streaming.transportStreamTimestamp");
+    payload.push_back('\0');
+    payload.append(6, '\0');
+    payload.push_back(0x0d);
+    payload.push_back(static_cast<char>(0xbb));
+    return id3v24Tag(id3v24Frame("PRIV", payload, 0));
+}
+
+// Issue #73: ID3v2.4 TIT2 with non-synchsafe size 00 00 00 80 (raw 128,
+// synchsafe 0) followed by a zlib PRIV with flag 0x08.
+std::string id3v24NonSynchsafeTit2ZlibPriv() {
+    static const unsigned char z[] = {
+        0x78, 0x9c, 0x4b, 0xce, 0xcf, 0xd5, 0x4b, 0x2c, 0x28, 0xc8, 0x49, 0xd5, 0x2b, 0x2e,
+        0x29, 0x4a, 0x4d, 0xcc, 0xcd, 0xcc, 0x4b, 0xd7, 0x2b, 0x29, 0x4a, 0xcc, 0x2b, 0x2e,
+        0xc8, 0x2f, 0x2a, 0x09, 0x06, 0x0b, 0x85, 0x64, 0xe6, 0xa6, 0x16, 0x97, 0x24, 0xe6,
+        0x16, 0x30, 0x80, 0x01, 0x63, 0xfc, 0x04, 0x00, 0x27, 0xd6, 0x12, 0xa3};
+    std::string tit2_payload(128, 'A');
+    tit2_payload[0] = '\0';
+    // Plain v2.3-style size (00 00 00 80) inside a v2.4 tag.
+    const std::string tit2 = id3v23Frame("TIT2", tit2_payload, 0);
+    const std::string priv = id3v24Frame(
+        "PRIV", std::string(reinterpret_cast<const char*>(z), sizeof(z)), 0x08);
+    return id3v24Tag(tit2 + priv);
+}
+
+std::string id3v24BenignSynchsafeTag() {
+    std::string tit2_payload(128, 'B');
+    tit2_payload[0] = '\0';
+    return id3v24Tag(id3v24Frame("TIT2", tit2_payload, 0));
+}
+
 bool writePrefixed(const std::filesystem::path& src, const std::filesystem::path& dst,
                    const std::string& prefix) {
     std::ifstream in(src, std::ios::binary);
@@ -1624,6 +1676,32 @@ void testLateStreamMaxPixels(const std::string& ffmpeg, const std::filesystem::p
         decoder.close();
     };
 
+    // Assert that the HLS peek itself refused the open before avformat_open_input
+    // could run FFmpeg's uncapped nested probe (which would otherwise decode the
+    // 12000x12000 frame and only fail later in avcodec_open2).
+    auto refusePeek = [&](const std::filesystem::path& path) {
+        std::ostringstream captured;
+        struct RestoreCerr {
+            std::streambuf* old;
+            ~RestoreCerr() { std::cerr.rdbuf(old); }
+        } restore{std::cerr.rdbuf(captured.rdbuf())};
+        FfmpegDecoder decoder;
+        decoder.setAllowLocalFile(true);
+        const bool opened = decoder.open(path.string());
+        decoder.close();
+        const std::string err = captured.str();
+        const bool peek_refused =
+            err.find("HLS playlist would run an uncapped nested probe") != std::string::npos;
+        const bool reached_codec = err.find("avcodec_open2") != std::string::npos;
+        std::cerr.rdbuf(restore.old);
+        if (opened || !peek_refused || reached_codec) {
+            std::cerr << err;
+        }
+        CHECK(!opened);
+        CHECK(peek_refused);
+        CHECK(!reached_codec);
+    };
+
     g_case = "hls ID3 uppercase owner refuses";
     {
         const auto ts = dir / "d4-id3-upper.ts";
@@ -1826,6 +1904,291 @@ void testLateStreamMaxPixels(const std::string& ffmpeg, const std::filesystem::p
                << "d4-id3-live4b.m3u8\n";
         master.close();
         refuseOpen(dir / "d4-id3-live-align.m3u8");
+    }
+
+    auto openLocalFirstFrame = [&](const std::filesystem::path& path) {
+        FfmpegDecoder decoder;
+        decoder.setAllowLocalFile(true);
+        const bool opened = decoder.open(path.string());
+        CHECK(opened);
+        if (opened) {
+            DecodedFrame frame;
+            CHECK(decoder.readFrame(frame));
+            expectYuv420(frame);
+        }
+        decoder.close();
+    };
+
+    // Issue #71: live MEDIA-SEQUENCE alignment with finished vs live siblings,
+    // sequence deltas 0, +1, and +2. Live playlist d4-seq-live4.m3u8 has 4
+    // segments starting at MEDIA-SEQUENCE 0 (cur_seq_no = 1), with ID3-huge at
+    // index 2 (seq 2). Benign segments are 6s at 2fps so the 5s probe window
+    // finishes inside the first segment instead of waiting at the live edge.
+    {
+        const std::filesystem::path smallLongPmt = dir / "small-long-pmt.ts";
+        const int long_rc = run(
+            {ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi",
+             "-i", "testsrc=size=160x120:rate=2:duration=8",
+             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+             "-g", "2", "-f", "mpegts", smallLongPmt.string()},
+            log);
+        CHECK(long_rc == 0);
+        if (long_rc != 0) {
+            std::cerr << "failed to generate 6s small mpegts fixture (exit " << long_rc << ")\n"
+                      << readFile(log);
+            return;
+        }
+        {
+            std::ofstream live4(dir / "d4-seq-live4.m3u8");
+            live4 << "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n"
+                  << "#EXT-X-MEDIA-SEQUENCE:0\n"
+                  << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                  << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                  << "#EXTINF:0.040,\n" << d4id3ts.filename().string() << "\n"
+                  << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n";
+        }
+        auto writeFinishedSeq = [&](const std::filesystem::path& p, int seq) {
+            std::ofstream out(p);
+            out << "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n"
+                << "#EXT-X-MEDIA-SEQUENCE:" << seq << "\n"
+                << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                << "#EXT-X-ENDLIST\n";
+        };
+        auto writeLiveSeq = [&](const std::filesystem::path& p, int seq) {
+            std::ofstream out(p);
+            out << "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n"
+                << "#EXT-X-MEDIA-SEQUENCE:" << seq << "\n"
+                << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n"
+                << "#EXTINF:6.000,\n" << smallLongPmt.filename().string() << "\n";
+        };
+        auto writeStreamInfMaster = [&](const std::filesystem::path& p,
+                                        const std::string& first,
+                                        const std::string& second) {
+            std::ofstream out(p);
+            out << "#EXTM3U\n#EXT-X-VERSION:4\n"
+                << "#EXT-X-STREAM-INF:BANDWIDTH=500000\n" << first << "\n"
+                << "#EXT-X-STREAM-INF:BANDWIDTH=400000\n" << second << "\n";
+        };
+        auto writeMediaVideoMaster = [&](const std::filesystem::path& p,
+                                         const std::string& video_rendition,
+                                         const std::string& live_variant) {
+            std::ofstream out(p);
+            out << "#EXTM3U\n#EXT-X-VERSION:4\n"
+                << "#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"vid\",NAME=\"main\",DEFAULT=YES,URI=\""
+                << video_rendition << "\"\n"
+                << "#EXT-X-STREAM-INF:BANDWIDTH=400000,VIDEO=\"vid\"\n"
+                << live_variant << "\n";
+        };
+
+        // Finished STREAM-INF sibling: deltas 0 (seq 1), +1 (seq 2), +2 (seq 3).
+        writeFinishedSeq(dir / "d4-seq-fin-d0.m3u8", 1);
+        writeFinishedSeq(dir / "d4-seq-fin-d1.m3u8", 2);
+        writeFinishedSeq(dir / "d4-seq-fin-d2.m3u8", 3);
+
+        g_case = "hls finished sibling delta 0 presents";
+        writeStreamInfMaster(dir / "d4-seq-fin-m0.m3u8", "d4-seq-fin-d0.m3u8", "d4-seq-live4.m3u8");
+        testDecode((dir / "d4-seq-fin-m0.m3u8").string());
+
+        g_case = "hls finished sibling delta +1 refuses";
+        writeStreamInfMaster(dir / "d4-seq-fin-m1.m3u8", "d4-seq-fin-d1.m3u8", "d4-seq-live4.m3u8");
+        refusePeek(dir / "d4-seq-fin-m1.m3u8");
+
+        g_case = "hls finished sibling delta +2 presents";
+        writeStreamInfMaster(dir / "d4-seq-fin-m2.m3u8", "d4-seq-fin-d2.m3u8", "d4-seq-live4.m3u8");
+        testDecode((dir / "d4-seq-fin-m2.m3u8").string());
+
+        // Finished EXT-X-MEDIA TYPE=VIDEO sibling: deltas 0, +1, +2.
+        g_case = "hls finished TYPE=VIDEO sibling delta 0 presents";
+        writeMediaVideoMaster(dir / "d4-seq-vid-m0.m3u8", "d4-seq-fin-d0.m3u8", "d4-seq-live4.m3u8");
+        openLocalFirstFrame(dir / "d4-seq-vid-m0.m3u8");
+
+        g_case = "hls finished TYPE=VIDEO sibling delta +1 refuses";
+        writeMediaVideoMaster(dir / "d4-seq-vid-m1.m3u8", "d4-seq-fin-d1.m3u8", "d4-seq-live4.m3u8");
+        refusePeek(dir / "d4-seq-vid-m1.m3u8");
+
+        g_case = "hls finished TYPE=VIDEO sibling delta +2 presents";
+        writeMediaVideoMaster(dir / "d4-seq-vid-m2.m3u8", "d4-seq-fin-d2.m3u8", "d4-seq-live4.m3u8");
+        openLocalFirstFrame(dir / "d4-seq-vid-m2.m3u8");
+
+        // Benign finished sibling delta +1 (all smallLongPmt) still presents.
+        g_case = "hls benign finished sibling delta +1 presents";
+        writeLiveSeq(dir / "d4-seq-live-benign.m3u8", 0);
+        writeStreamInfMaster(dir / "d4-seq-fin-benign.m3u8", "d4-seq-fin-d1.m3u8",
+                             "d4-seq-live-benign.m3u8");
+        testDecode((dir / "d4-seq-fin-benign.m3u8").string());
+
+        // Live STREAM-INF sibling (4 segs -> cur_seq_no = seq + 1):
+        // deltas 0 (seq 0), +1 (seq 1), +2 (seq 2).
+        writeLiveSeq(dir / "d4-seq-live-d0.m3u8", 0);
+        writeLiveSeq(dir / "d4-seq-live-d1.m3u8", 1);
+        writeLiveSeq(dir / "d4-seq-live-d2.m3u8", 2);
+
+        g_case = "hls live sibling delta 0 presents";
+        writeStreamInfMaster(dir / "d4-seq-live-m0.m3u8", "d4-seq-live-d0.m3u8", "d4-seq-live4.m3u8");
+        openLocalFirstFrame(dir / "d4-seq-live-m0.m3u8");
+
+        g_case = "hls live sibling delta +1 refuses";
+        writeStreamInfMaster(dir / "d4-seq-live-m1.m3u8", "d4-seq-live-d1.m3u8", "d4-seq-live4.m3u8");
+        refusePeek(dir / "d4-seq-live-m1.m3u8");
+
+        g_case = "hls live sibling delta +2 presents";
+        writeStreamInfMaster(dir / "d4-seq-live-m2.m3u8", "d4-seq-live-d2.m3u8", "d4-seq-live4.m3u8");
+        openLocalFirstFrame(dir / "d4-seq-live-m2.m3u8");
+    }
+
+    // Issue #72: EXT-X-BYTERANGE compact N@offset, spaced "N @offset",
+    // space after '@', no-offset implicit continuation, and Apple's compact
+    // #EXT-X-BYTERANGE:326744@0 form.
+    {
+        const auto ranged_space = dir / "d4-id3-range-space.ts";
+        const std::string id3_prefix = id3v23HlsTimestampTag();
+        {
+            std::ofstream out(ranged_space, std::ios::binary);
+            out << std::string(20, 'X');
+            out << id3_prefix;
+            std::ifstream in(hugePmt, std::ios::binary);
+            out << in.rdbuf();
+        }
+        const uint64_t slice = id3_prefix.size() + std::filesystem::file_size(hugePmt);
+
+        auto writeSingleByteRange = [&](const std::filesystem::path& p,
+                                        const std::string& range_spec,
+                                        const std::string& seg_name) {
+            std::ofstream out(p);
+            out << "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:1\n"
+                << "#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:0.040,\n"
+                << "#EXT-X-BYTERANGE:" << range_spec << "\n"
+                << seg_name << "\n#EXT-X-ENDLIST\n";
+        };
+
+        g_case = "hls BYTERANGE compact N@20 ID3 refuses";
+        writeSingleByteRange(dir / "d4-br-compact.m3u8", std::to_string(slice) + "@20",
+                             ranged_space.filename().string());
+        refusePeek(dir / "d4-br-compact.m3u8");
+
+        g_case = "hls BYTERANGE spaced N @20 ID3 refuses";
+        writeSingleByteRange(dir / "d4-br-space-before.m3u8", std::to_string(slice) + " @20",
+                             ranged_space.filename().string());
+        refusePeek(dir / "d4-br-space-before.m3u8");
+
+        g_case = "hls BYTERANGE space after @ ID3 refuses";
+        writeSingleByteRange(dir / "d4-br-space-after.m3u8", std::to_string(slice) + "@ 20",
+                             ranged_space.filename().string());
+        refusePeek(dir / "d4-br-space-after.m3u8");
+
+        g_case = "hls BYTERANGE spaces around @ ID3 refuses";
+        writeSingleByteRange(dir / "d4-br-space-both.m3u8", std::to_string(slice) + " @ 20",
+                             ranged_space.filename().string());
+        refusePeek(dir / "d4-br-space-both.m3u8");
+
+        g_case = "hls BYTERANGE benign spaced N @offset skips leading ID3";
+        const auto benign_spaced = dir / "d4-br-benign-space.ts";
+        {
+            std::ofstream out(benign_spaced, std::ios::binary);
+            out << id3_prefix;
+            std::ifstream in(smallPmt, std::ios::binary);
+            out << in.rdbuf();
+        }
+        writeSingleByteRange(dir / "d4-br-benign-space.m3u8",
+                             std::to_string(std::filesystem::file_size(smallPmt)) + " @" +
+                                 std::to_string(id3_prefix.size()),
+                             benign_spaced.filename().string());
+        testDecode((dir / "d4-br-benign-space.m3u8").string());
+
+        // Compact Apple form (#EXT-X-BYTERANGE:326744@0) followed by an
+        // implicit-offset range (no '@') starting at 326744.
+        constexpr uint64_t kAppleRangeLen = 326744;
+        std::string small_bytes;
+        {
+            std::ifstream in(smallPmt, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            small_bytes = ss.str();
+        }
+        CHECK(!small_bytes.empty() && small_bytes.size() <= kAppleRangeLen &&
+              (small_bytes.size() % 188) == 0);
+        std::string padded_apple = small_bytes;
+        std::string null_ts(188, static_cast<char>(0xFF));
+        null_ts[0] = 0x47;
+        null_ts[1] = 0x1F;
+        null_ts[2] = static_cast<char>(0xFF);
+        null_ts[3] = 0x10;
+        while (padded_apple.size() + 188 <= kAppleRangeLen) {
+            padded_apple += null_ts;
+        }
+        CHECK(padded_apple.size() == kAppleRangeLen);
+
+        g_case = "hls BYTERANGE Apple 326744@0 + implicit offset benign presents";
+        const auto apple_ok = dir / "d4-br-apple-ok.ts";
+        {
+            std::ofstream out(apple_ok, std::ios::binary);
+            out << padded_apple << small_bytes;
+        }
+        {
+            std::ofstream out(dir / "d4-br-apple-ok.m3u8");
+            out << "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:11\n"
+                << "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                << "#EXTINF:0.400,\t\n"
+                << "#EXT-X-BYTERANGE:326744@0\n"
+                << apple_ok.filename().string() << "\n"
+                << "#EXTINF:0.400,\t\n"
+                << "#EXT-X-BYTERANGE:" << small_bytes.size() << "\n"
+                << apple_ok.filename().string() << "\n"
+                << "#EXT-X-ENDLIST\n";
+        }
+        testDecode((dir / "d4-br-apple-ok.m3u8").string());
+
+        g_case = "hls BYTERANGE Apple 326744@0 + implicit offset ID3 refuses";
+        const auto apple_id3 = dir / "d4-br-apple-id3.ts";
+        {
+            std::ofstream out(apple_id3, std::ios::binary);
+            out << padded_apple << id3_prefix;
+            std::ifstream in(hugePmt, std::ios::binary);
+            out << in.rdbuf();
+        }
+        {
+            std::ofstream out(dir / "d4-br-apple-id3.m3u8");
+            out << "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:11\n"
+                << "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+                << "#EXTINF:0.400,\n"
+                << "#EXT-X-BYTERANGE:326744@0\n"
+                << apple_id3.filename().string() << "\n"
+                << "#EXTINF:0.040,\n"
+                << "#EXT-X-BYTERANGE:" << slice << "\n"
+                << apple_id3.filename().string() << "\n"
+                << "#EXT-X-ENDLIST\n";
+        }
+        refusePeek(dir / "d4-br-apple-id3.m3u8");
+    }
+
+    // Issue #73: ID3v2.4 non-synchsafe frame size 00 00 00 80 + zlib PRIV,
+    // plus valid Apple-style ID3v2.4 synchsafe timestamp tag and benign v2.4.
+    {
+        g_case = "hls ID3v2.4 non-synchsafe size 0x80 zlib PRIV refuses";
+        const auto ts_bad = dir / "d4-id3v24-nonsynch.ts";
+        CHECK(writePrefixed(hugePmt, ts_bad, id3v24NonSynchsafeTit2ZlibPriv()));
+        writeMediaPlaylist(dir / "d4-id3v24-nonsynch.m3u8", ts_bad.filename().string());
+        refusePeek(dir / "d4-id3v24-nonsynch.m3u8");
+
+        g_case = "hls ID3v2.4 valid Apple timestamp PRIV refuses";
+        const std::string apple_v24 = id3v24AppleTimestampTag();
+        CHECK(apple_v24.size() == 73);
+        CHECK(apple_v24[3] == 4);
+        CHECK(static_cast<unsigned char>(apple_v24[9]) == 0x3f);
+        CHECK(static_cast<unsigned char>(apple_v24[17]) == 0x35);
+        CHECK(apple_v24[18] == 0 && apple_v24[19] == 0);
+        const auto ts_apple = dir / "d4-id3v24-apple.ts";
+        CHECK(writePrefixed(hugePmt, ts_apple, apple_v24));
+        writeMediaPlaylist(dir / "d4-id3v24-apple.m3u8", ts_apple.filename().string());
+        refusePeek(dir / "d4-id3v24-apple.m3u8");
+
+        g_case = "hls ID3v2.4 benign synchsafe tag presents";
+        const auto ts_ok = dir / "d4-id3v24-benign.ts";
+        CHECK(writePrefixed(smallPmt, ts_ok, id3v24BenignSynchsafeTag()));
+        writeMediaPlaylist(dir / "d4-id3v24-benign.m3u8", ts_ok.filename().string());
+        testDecode((dir / "d4-id3v24-benign.m3u8").string());
     }
 
     {
