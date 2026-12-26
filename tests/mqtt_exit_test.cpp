@@ -1242,8 +1242,18 @@ void testInvalidHostAndPrefixConfig(int port, const std::string& dir) {
         if (pid <= 0) {
             fail("config empty-prefix-live: fork failed");
         } else {
-            if (!waitUntil([&] { return fileContains(outPath, "subscribed to amlogic-multistream/cmd/#"); },
-                           5000)) {
+            // handleConnect() and start() write to stdout from different threads,
+            // so check each piece instead of assuming they stay contiguous.
+            const std::string brokerLine =
+                "MQTT broker 127.0.0.1:" + portStr + " prefix amlogic-multistream";
+            if (!waitUntil(
+                    [&] {
+                        return fileContains(outPath, brokerLine) &&
+                               fileContains(outPath, "MQTT connected, subscribed to ") &&
+                               fileContains(outPath, "amlogic-multistream/cmd/#") &&
+                               fileContains(outPath, "MQTT status {\"online\":true");
+                    },
+                    5000)) {
                 fail("config empty-prefix-live: did not subscribe with default prefix");
                 dumpFile(outPath);
                 dumpFile(errPath);
@@ -1253,6 +1263,12 @@ void testInvalidHostAndPrefixConfig(int port, const std::string& dir) {
             if (!result.exited || result.code != 0) {
                 fail("config empty-prefix-live: expected exit 0, got exited=" + std::to_string(result.exited) +
                      " code=" + std::to_string(result.code));
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            const std::string status = readRetained(port, "amlogic-multistream/status");
+            if (status.find("\"online\":false") == std::string::npos) {
+                fail("config empty-prefix-live: missing retained offline status on default prefix: " + status);
                 dumpFile(outPath);
                 dumpFile(errPath);
             }
@@ -1271,7 +1287,15 @@ void testInvalidHostAndPrefixConfig(int port, const std::string& dir) {
         if (pid <= 0) {
             fail("config cli-overrides-bad-env: fork failed");
         } else {
-            if (!waitUntil([&] { return fileContains(outPath, "subscribed to valid/sub/cmd/#"); }, 5000)) {
+            const std::string brokerLine = "MQTT broker 127.0.0.1:" + portStr + " prefix valid/sub";
+            if (!waitUntil(
+                    [&] {
+                        return fileContains(outPath, brokerLine) &&
+                               fileContains(outPath, "MQTT connected, subscribed to ") &&
+                               fileContains(outPath, "valid/sub/cmd/#") &&
+                               fileContains(outPath, "MQTT status {\"online\":true");
+                    },
+                    5000)) {
                 fail("config cli-overrides-bad-env: CLI override did not connect and subscribe");
                 dumpFile(outPath);
                 dumpFile(errPath);
@@ -1281,6 +1305,12 @@ void testInvalidHostAndPrefixConfig(int port, const std::string& dir) {
             if (!result.exited || result.code != 0) {
                 fail("config cli-overrides-bad-env: expected exit 0, got exited=" +
                      std::to_string(result.exited) + " code=" + std::to_string(result.code));
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            const std::string status = readRetained(port, "valid/sub/status");
+            if (status.find("\"online\":false") == std::string::npos) {
+                fail("config cli-overrides-bad-env: missing retained offline status on CLI prefix: " + status);
                 dumpFile(outPath);
                 dumpFile(errPath);
             }
