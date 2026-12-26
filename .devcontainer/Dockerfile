@@ -23,6 +23,7 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         libfuse2t64 \
         libmosquitto-dev \
         libswscale-dev \
+        mosquitto \
         patchelf \
         pkg-config \
         squashfs-tools \

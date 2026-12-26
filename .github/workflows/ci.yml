@@ -91,9 +91,10 @@ jobs:
             pkg-config \
             squashfs-tools
 
-      # The install step above provides libav*, libmosquitto, libdrm, and the
-      # ffmpeg CLI. AMS_REQUIRE_DECODER_TESTS makes a green run that never
-      # executed ffmpeg_decoder, present_smoke, or stream_player_http fail.
+      # The install step above provides libav*, libmosquitto, libdrm, the
+      # ffmpeg CLI, and mosquitto. AMS_REQUIRE_DECODER_TESTS makes a green run
+      # that never executed ffmpeg_decoder, present_smoke, stream_player_http,
+      # mqtt_exit_test, or mqtt_reconnect fail.
       - name: Run unit tests
         env:
           AMS_REQUIRE_DECODER_TESTS: "1"
