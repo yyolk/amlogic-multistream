@@ -406,11 +406,15 @@ void MqttController::finishProcess(StreamPlayer& player, Renderer& renderer, int
     player.drain(StreamPlayer::kExitJoinDeadline);
     renderer.shutdown();
     if (sent) {
+        bool stillConnected = false;
         {
             std::lock_guard<std::mutex> lock(disconnectMu_);
-            disconnected_ = false;
+            stillConnected = connected_.load();
+            if (stillConnected) {
+                disconnected_ = false;
+            }
         }
-        if (mosquitto_disconnect(mosq_) == MOSQ_ERR_SUCCESS) {
+        if (stillConnected && mosquitto_disconnect(mosq_) == MOSQ_ERR_SUCCESS) {
             std::unique_lock<std::mutex> lock(disconnectMu_);
             disconnectCv_.wait_for(lock, kDisconnectWait, [this] { return disconnected_; });
         }
@@ -422,13 +426,13 @@ void MqttController::finishProcess(StreamPlayer& player, Renderer& renderer, int
 }
 
 void MqttController::loadConfig(int argc, char* argv[]) {
-    if (const char* value = std::getenv("MQTT_HOST")) {
+    if (const char* value = std::getenv("MQTT_HOST"); value && *value != '\0') {
         config_.host = value;
     }
     if (const char* value = std::getenv("MQTT_PORT")) {
         config_.port = parsePort(value, config_.port, "MQTT_PORT");
     }
-    if (const char* value = std::getenv("MQTT_TOPIC_PREFIX")) {
+    if (const char* value = std::getenv("MQTT_TOPIC_PREFIX"); value && *value != '\0') {
         config_.prefix = value;
     }
     if (const char* value = std::getenv("MQTT_USERNAME")) {
@@ -493,14 +497,15 @@ void MqttController::loadConfig(int argc, char* argv[]) {
         }
     }
 
+    const std::string rawPrefix = config_.prefix;
     stripTrailingSlashes(config_.prefix);
     if (!validPrefix(config_.prefix)) {
-        std::cerr << "Invalid MQTT topic prefix, using amlogic-multistream\n";
-        config_.prefix = "amlogic-multistream";
+        std::cerr << "Invalid MQTT topic prefix '" << sanitizeForLog(rawPrefix) << "'\n";
+        configError_ = true;
     }
     if (!validHost(config_.host)) {
-        std::cerr << "Invalid MQTT host, using localhost\n";
-        config_.host = "localhost";
+        std::cerr << "Invalid MQTT host '" << sanitizeForLog(config_.host) << "'\n";
+        configError_ = true;
     }
     if (config_.clientId.empty()) {
         config_.clientId = "amlogic-multistream";
@@ -546,6 +551,7 @@ void MqttController::printUsage() const {
 
 void MqttController::handleConnect(struct mosquitto* mosq, int rc) {
     if (rc != 0) {
+        connected_.store(false);
         std::cerr << "MQTT connect rejected: " << mosquitto_connack_string(rc) << "\n";
         if (authenticationRejected(rc)) {
             const int attempts = authRejects_.fetch_add(1) + 1;
@@ -560,6 +566,7 @@ void MqttController::handleConnect(struct mosquitto* mosq, int rc) {
     if (closing_) {
         return;
     }
+    connected_.store(true);
     const std::string filter = config_.prefix + "/cmd/#";
     const int sub = mosquitto_subscribe(mosq, nullptr, filter.c_str(), 1);
     if (sub != MOSQ_ERR_SUCCESS) {
@@ -631,7 +638,7 @@ bool MqttController::refreshWill(bool fatal) {
 }
 
 bool MqttController::publishRaw(const std::string& topic, const std::string& payload, bool retain) {
-    if (!mosq_) {
+    if (!mosq_ || !connected_.load()) {
         return false;
     }
     const int rc = mosquitto_publish(mosq_, nullptr, topic.c_str(), static_cast<int>(payload.size()),
@@ -649,6 +656,7 @@ bool MqttController::publishRaw(const std::string& topic, const std::string& pay
 }
 
 void MqttController::shutdown() {
+    connected_.store(false);
     if (mosq_) {
         mosquitto_disconnect(mosq_);
         if (loopStarted_) {
@@ -695,6 +703,7 @@ void MqttController::onDisconnect(struct mosquitto*, void* obj, int rc) {
         auto* self = static_cast<MqttController*>(obj);
         {
             std::lock_guard<std::mutex> lock(self->disconnectMu_);
+            self->connected_.store(false);
             self->disconnected_ = true;
         }
         self->disconnectCv_.notify_all();
