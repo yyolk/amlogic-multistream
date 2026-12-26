@@ -19,6 +19,10 @@
 #include <string>
 #include <vector>
 
+extern "C" {
+#include <libavutil/log.h>
+}
+
 // Local software-decode smoke test. Generates a tiny fixture with the
 // ffmpeg CLI and pulls one YUV420P frame through FfmpegDecoder.
 // Exit 77 when the CLI is missing so ctest can mark the test skipped.
@@ -29,9 +33,12 @@
 // process. It does not use an outside network. It fails if a later segment
 // of the variant that was not selected is still requested.
 //
-// SURVIVING4 H1: an HLS master with a separate ADTS audio rendition. hls.c
-// copies the format whitelist onto that rendition during open, before audio
-// can be discarded. open() must succeed and a video frame must be presented.
+// SURVIVING4 H1 / Nit F6: HLS masters with a TYPE=AUDIO rendition are
+// rewritten to the first STREAM-INF before open (AUDIT12 D4). Masters with
+// packed-audio STREAM-INF variants (ADTS, AC-3, E-AC-3, MP3) and no
+// TYPE=AUDIO tag still open each variant inside hls.c under the copied
+// format and codec whitelists; open() must succeed without whitelist errors
+// and present a video frame.
 //
 // AUDIT4 A4 / Nit F5: a standalone song.mp3 with an ID3 APIC cover must not
 // open, and streams marked AV_DISPOSITION_ATTACHED_PIC (in m4a/mp4 or
@@ -93,6 +100,54 @@ std::string readFile(const std::filesystem::path& path) {
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+std::string* g_av_log_buf = nullptr;
+
+void captureAvLogCallback(void* ptr, int level, const char* fmt, va_list vl) {
+    if (level > AV_LOG_ERROR) {
+        return;
+    }
+    char line[1024];
+    int print_prefix = 1;
+    av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &print_prefix);
+    if (g_av_log_buf != nullptr) {
+        g_av_log_buf->append(line);
+    }
+}
+
+class AvLogCapture {
+public:
+    AvLogCapture() : prev_(g_av_log_buf) {
+        g_av_log_buf = &buf_;
+        av_log_set_callback(&captureAvLogCallback);
+    }
+    ~AvLogCapture() {
+        g_av_log_buf = prev_;
+        if (prev_ == nullptr) {
+            av_log_set_callback(&av_log_default_callback);
+        }
+    }
+    AvLogCapture(const AvLogCapture&) = delete;
+    AvLogCapture& operator=(const AvLogCapture&) = delete;
+
+    const std::string& str() const { return buf_; }
+
+private:
+    std::string buf_;
+    std::string* prev_ = nullptr;
+};
+
+int countLogPath(const std::string& log, const std::string& path) {
+    int count = 0;
+    std::istringstream in(log);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line == path) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 // Returns the child exit status, 127 if the executable cannot be run, or -1
@@ -1019,9 +1074,12 @@ void testRejectAttachedPic(const std::string& ffmpeg,
     server.stop();
 }
 
-// Master playlist plus a raw-ADTS audio rendition. The video playlist is
-// MPEG-TS. The audio playlist's segment probes as format "aac", which hls.c
-// opens under the copied format whitelist.
+// Master playlist with an external #EXT-X-MEDIA:TYPE=AUDIO ADTS rendition.
+// After AUDIT12 D4 (#70), preferFirstHlsVariantIfExternalAudio() rewrites any
+// master naming TYPE=AUDIO directly to its first STREAM-INF (video/index.m3u8)
+// before avformat_open_input, so hls.c never opens audio0.aac on this path.
+// Non-rewritten packed-audio STREAM-INF variants are covered separately in
+// testPackedAudioStreamInfMasters().
 void testAdtsAudioMaster(const std::string& ffmpeg, const std::filesystem::path& dir) {
     g_case = "generate adts hls master";
     const std::filesystem::path root = dir / "adts-master";
@@ -1055,8 +1113,6 @@ void testAdtsAudioMaster(const std::string& ffmpeg, const std::filesystem::path&
         ++g_failures;
         return;
     }
-    // A .aac name whose payload is MPEG-TS stays on the old whitelist. The
-    // rendition has to probe as ADTS (sync word 0xFFF) or this case is not H1.
     {
         std::ifstream adts(root / "audio0.aac", std::ios::binary);
         unsigned char hdr[2] = {};
@@ -1087,14 +1143,41 @@ void testAdtsAudioMaster(const std::string& ffmpeg, const std::filesystem::path&
                << "video/index.m3u8\n";
     }
 
-    g_case = "hls adts audio master";
+    g_case = "hls adts TYPE=AUDIO master local";
+    {
+        FfmpegDecoder local;
+        local.setAllowLocalFile(true);
+        const bool opened = local.open((root / "master.m3u8").string());
+        CHECK(opened);
+        if (opened) {
+            int got = 0;
+            for (; got < 32; ++got) {
+                DecodedFrame frame;
+                if (!local.readFrame(frame)) {
+                    break;
+                }
+                expectYuv420(frame);
+            }
+            CHECK(got >= 1);
+        }
+        local.close();
+    }
+
+    g_case = "hls adts TYPE=AUDIO master http rewrites to video";
+    const std::filesystem::path get_log = root / "gets.log";
+    LocalHttp server = startLocalHttp(root, get_log);
+    CHECK(server.pid > 0);
+    CHECK(server.port > 0);
+    if (server.pid <= 0 || server.port <= 0) {
+        return;
+    }
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/master.m3u8";
     FfmpegDecoder decoder;
-    decoder.setAllowLocalFile(true);
-    const std::string url = (root / "master.m3u8").string();
     const bool opened = decoder.open(url);
     CHECK(opened);
     if (!opened) {
         decoder.close();
+        server.stop();
         return;
     }
 
@@ -1108,6 +1191,173 @@ void testAdtsAudioMaster(const std::string& ffmpeg, const std::filesystem::path&
     }
     CHECK(got >= 1);
     decoder.close();
+    server.stop();
+
+    const std::string gets = readFile(get_log);
+    CHECK(countLogPath(gets, "/video/index.m3u8") >= 1);
+    CHECK(countLogPath(gets, "/audio0.aac") == 0);
+}
+
+// Nit F6: HLS masters with a packed-audio #EXT-X-STREAM-INF variant and no
+// #EXT-X-MEDIA:TYPE=AUDIO tag are NOT rewritten by AUDIT12 D4. hls.c opens
+// every variant under the copied format_whitelist, and avformat_find_stream_info
+// probes audio decoders under codec_whitelist. Exercise all four packed-audio
+// demuxers (aac/ADTS, ac3, eac3, mp3) and verify the audio segment is fetched
+// by hls.c and opens with no whitelist errors.
+void testPackedAudioStreamInfMasters(const std::string& ffmpeg, const std::filesystem::path& dir) {
+    g_case = "generate packed-audio STREAM-INF masters";
+    const std::filesystem::path root = dir / "packed-audio-masters";
+    const std::filesystem::path video_dir = root / "video";
+    std::filesystem::create_directories(video_dir);
+    const std::filesystem::path log = root / "ffmpeg.log";
+
+    const int video_rc = run(
+        {ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc=size=160x120:rate=10:duration=0.4",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an",
+         "-hls_time", "1", "-hls_list_size", "0", "-hls_playlist_type", "vod",
+         "-hls_segment_filename", (video_dir / "index%d.ts").string(),
+         (video_dir / "index.m3u8").string()},
+        log);
+    if (video_rc != 0) {
+        std::cerr << "failed to generate packed-audio master video (exit " << video_rc << ")\n"
+                  << readFile(log);
+        ++g_failures;
+        return;
+    }
+
+    struct PackedAudioCase {
+        const char* label;
+        const char* ext;
+        std::vector<std::string> enc_args;
+    };
+    const std::vector<PackedAudioCase> cases = {
+        {"adts", "aac", {"-c:a", "aac", "-f", "adts"}},
+        {"ac3", "ac3", {"-c:a", "ac3", "-b:a", "192k", "-f", "ac3"}},
+        {"eac3", "eac3", {"-c:a", "eac3", "-b:a", "192k", "-f", "eac3"}},
+        {"mp3", "mp3", {"-c:a", "libmp3lame", "-b:a", "64k", "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3"}},
+    };
+
+    for (const PackedAudioCase& c : cases) {
+        const std::filesystem::path seg = root / (std::string("audio0.") + c.ext);
+        std::vector<std::string> cmd = {
+            ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=44100:duration=0.4"};
+        cmd.insert(cmd.end(), c.enc_args.begin(), c.enc_args.end());
+        cmd.push_back(seg.string());
+        const int rc = run(cmd, log);
+        if (rc != 0) {
+            std::cerr << "failed to generate packed-audio " << c.label << " fixture (exit " << rc
+                      << ")\n"
+                      << readFile(log);
+            ++g_failures;
+            return;
+        }
+        std::ifstream in(seg, std::ios::binary);
+        unsigned char hdr[6] = {};
+        in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        bool sync_ok = static_cast<bool>(in);
+        if (sync_ok) {
+            if (std::string(c.ext) == "aac") {
+                sync_ok = hdr[0] == 0xFF && (hdr[1] & 0xF0) == 0xF0;
+            } else if (std::string(c.ext) == "ac3") {
+                sync_ok = hdr[0] == 0x0B && hdr[1] == 0x77 && (hdr[5] >> 3) <= 10;
+            } else if (std::string(c.ext) == "eac3") {
+                sync_ok = hdr[0] == 0x0B && hdr[1] == 0x77 && (hdr[5] >> 3) > 10;
+            } else if (std::string(c.ext) == "mp3") {
+                sync_ok = hdr[0] == 0xFF && (hdr[1] & 0xE6) == 0xE2;
+            }
+        }
+        if (!sync_ok) {
+            std::cerr << "packed-audio " << c.label << " fixture failed sync-word check\n";
+            ++g_failures;
+            return;
+        }
+
+        std::ofstream audio_pl(root / (std::string("audio-") + c.ext + ".m3u8"));
+        audio_pl << "#EXTM3U\n"
+                 << "#EXT-X-VERSION:3\n"
+                 << "#EXT-X-TARGETDURATION:1\n"
+                 << "#EXT-X-MEDIA-SEQUENCE:0\n"
+                 << "#EXTINF:0.400,\n"
+                 << seg.filename().string() << "\n"
+                 << "#EXT-X-ENDLIST\n";
+
+        std::ofstream master_pl(root / (std::string("master-") + c.ext + ".m3u8"));
+        master_pl << "#EXTM3U\n"
+                  << "#EXT-X-VERSION:4\n"
+                  << "#EXT-X-STREAM-INF:BANDWIDTH=400000\n"
+                  << "video/index.m3u8\n"
+                  << "#EXT-X-STREAM-INF:BANDWIDTH=64000\n"
+                  << "audio-" << c.ext << ".m3u8\n";
+    }
+
+    // Also test a master where the packed-audio STREAM-INF precedes video.
+    {
+        std::ofstream master_audio_first(root / "master-mp3-first.m3u8");
+        master_audio_first << "#EXTM3U\n"
+                           << "#EXT-X-VERSION:4\n"
+                           << "#EXT-X-STREAM-INF:BANDWIDTH=64000\n"
+                           << "audio-mp3.m3u8\n"
+                           << "#EXT-X-STREAM-INF:BANDWIDTH=400000\n"
+                           << "video/index.m3u8\n";
+    }
+
+    const std::filesystem::path get_log = root / "gets.log";
+    LocalHttp server = startLocalHttp(root, get_log);
+    CHECK(server.pid > 0);
+    CHECK(server.port > 0);
+    if (server.pid <= 0 || server.port <= 0) {
+        return;
+    }
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+
+    auto runMasterCase = [&](const char* case_name, const std::string& master_path,
+                             const std::string& expected_audio_seg) {
+        g_case = case_name;
+        {
+            std::ofstream trunc(get_log, std::ios::trunc);
+        }
+        AvLogCapture avlog;
+        FfmpegDecoder decoder;
+        const bool opened = decoder.open(base + master_path);
+        CHECK(opened);
+        int got = 0;
+        if (opened) {
+            for (; got < 32; ++got) {
+                DecodedFrame frame;
+                if (!decoder.readFrame(frame)) {
+                    break;
+                }
+                expectYuv420(frame);
+            }
+        }
+        decoder.close();
+
+        const std::string gets = readFile(get_log);
+        const int seg_hits = countLogPath(gets, expected_audio_seg);
+        const bool whitelist_err = avlog.str().find("not on whitelist") != std::string::npos;
+        if (!opened || got < 1 || seg_hits < 2 || whitelist_err) {
+            std::cerr << "case " << case_name << " opened=" << opened << " got=" << got
+                      << " seg_hits=" << seg_hits << "\nGETs:\n"
+                      << gets << "av_log:\n"
+                      << avlog.str();
+        }
+        CHECK(got >= 1);
+        // 1st GET is playlistWouldNestedId3Probe() peek; 2nd GET is hls.c
+        // opening the packed-audio variant under kFormatWhitelist.
+        CHECK(seg_hits >= 2);
+        CHECK(!whitelist_err);
+    };
+
+    runMasterCase("hls packed-audio STREAM-INF adts", "/master-aac.m3u8", "/audio0.aac");
+    runMasterCase("hls packed-audio STREAM-INF ac3", "/master-ac3.m3u8", "/audio0.ac3");
+    runMasterCase("hls packed-audio STREAM-INF eac3", "/master-eac3.m3u8", "/audio0.eac3");
+    runMasterCase("hls packed-audio STREAM-INF mp3", "/master-mp3.m3u8", "/audio0.mp3");
+    runMasterCase("hls packed-audio STREAM-INF mp3 before video", "/master-mp3-first.m3u8",
+                  "/audio0.mp3");
+
+    server.stop();
 }
 
 void testExtentCap(const std::string& ffmpeg, const std::filesystem::path& dir) {
@@ -2638,6 +2888,7 @@ int main() {
             testDecode(playlist.string());
             hls_decoded = true;
             testAdtsAudioMaster(ffmpeg, tmp.path());
+            testPackedAudioStreamInfMasters(ffmpeg, tmp.path());
 
             g_case = "generate hls master";
             const std::filesystem::path master_root = tmp.path() / "master";

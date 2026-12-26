@@ -35,9 +35,11 @@ namespace {
 // the connection just alive; DecoderBackend::abort() does.
 constexpr const char* kRwTimeoutUs = "15000000";
 
-// format_whitelist passed to avformat_open_input. hls.c copies it onto each
-// rendition before AVDISCARD_ALL can drop a separate audio playlist, so the
-// packed-audio demuxers (aac, ac3, eac3, mp3) have to be listed here
+// format_whitelist passed to avformat_open_input. TYPE=AUDIO masters are
+// rewritten to their first STREAM-INF before open (AUDIT12 D4), but masters
+// with non-rewritten packed-audio STREAM-INF variants still have hls.c copy
+// this whitelist onto each variant before AVDISCARD_ALL can drop audio, so
+// the packed-audio demuxers (aac, ac3, eac3, mp3) stay listed here
 // (SURVIVING4 H1). gif, image2, and the other image demuxers are not listed.
 constexpr const char* kFormatWhitelist =
     "hls,mpegts,mov,mp4,mpeg,aac,ac3,eac3,mp3";
