@@ -709,9 +709,14 @@ void testBrokerGoneStalledLookup(Broker& broker, int port, const std::string& di
             kill(player.pid, SIGTERM);
             const Exit result = waitExit(player.pid, 5000);
             std::cout << "gone-dns elapsedMs=" << result.elapsedMs << " code=" << result.code << "\n";
-            if (!result.exited || result.code != 0 || result.elapsedMs > 1500) {
-                fail("gone-dns: expected exit 0 within 1500 ms, got exited=" + std::to_string(result.exited) +
+            if (!result.exited || result.code != 0 || result.elapsedMs >= 400) {
+                fail("gone-dns: expected exit 0 under 400 ms, got exited=" + std::to_string(result.exited) +
                      " code=" + std::to_string(result.code) + " elapsedMs=" + std::to_string(result.elapsedMs));
+                dumpFile(player.out);
+                dumpFile(player.err);
+            }
+            if (fileContains(player.out, "MQTT status {\"online\":false")) {
+                fail("gone-dns: logged bogus offline status while disconnected");
                 dumpFile(player.out);
                 dumpFile(player.err);
             }
@@ -796,10 +801,22 @@ void testBlackholedBroker(Broker& broker, int port, const std::string& dir) {
             kill(player.pid, SIGTERM);
             const Exit result = waitExit(player.pid, 5000);
             std::cout << "gone-blackhole elapsedMs=" << result.elapsedMs << " code=" << result.code << "\n";
-            if (!result.exited || result.code != 0 || result.elapsedMs > 1500) {
-                fail("gone-blackhole: expected exit 0 within 1500 ms, got exited=" +
+            // Nit N2: must skip offline publish and the 500 ms DISCONNECT wait
+            // while disconnected, even though the reconnect socket is open in connect().
+            if (!result.exited || result.code != 0 || result.elapsedMs >= 400) {
+                fail("gone-blackhole: expected exit 0 under 400 ms, got exited=" +
                      std::to_string(result.exited) + " code=" + std::to_string(result.code) +
                      " elapsedMs=" + std::to_string(result.elapsedMs));
+                dumpFile(player.out);
+                dumpFile(player.err);
+            }
+            if (fileContains(player.out, "MQTT status {\"online\":false")) {
+                fail("gone-blackhole: logged bogus offline status while reconnect was blackholed");
+                dumpFile(player.out);
+                dumpFile(player.err);
+            }
+            if (fileContains(player.err, "MQTT publish failed")) {
+                fail("gone-blackhole: attempted mosquitto_publish while disconnected");
                 dumpFile(player.out);
                 dumpFile(player.err);
             }
@@ -1022,6 +1039,11 @@ void testStartupAuthExitCode(Broker& broker, int port, const std::string& dir) {
     // kExitJoinDeadline or _exit(0).
     if (result.elapsedMs > 1500) {
         fail("startup auth: empty reaper took " + std::to_string(result.elapsedMs) + " ms");
+        dumpFile(outPath);
+        dumpFile(errPath);
+    }
+    if (fileContains(outPath, "MQTT status {\"online\":false")) {
+        fail("startup auth: logged bogus offline status without ever connecting");
         dumpFile(outPath);
         dumpFile(errPath);
     }

@@ -81,7 +81,8 @@ private:
     // calls mosquitto_loop_stop, which joins a reconnect that can sit in
     // getaddrinfo or a blocking connect() well past launch-coreelec.sh's 10s
     // SIGTERM poll. DISCONNECT is sent only when the offline publish was
-    // queued, and its wait is capped at 500ms.
+    // queued on a live connection that is still up, and its wait is capped
+    // at 500ms.
     [[noreturn]] void finishProcess(StreamPlayer& player, Renderer& renderer, int exitCode);
     void shutdown();
 
@@ -108,6 +109,10 @@ private:
     // "online": true that the exit DISCONNECT would then keep retained.
     std::mutex closeMu_;
     bool closing_ = false;
+    // Live broker session state. handleConnect sets it on rc == 0 (when not
+    // closing_); onDisconnect clears it. publishRaw and finishProcess check it
+    // instead of trusting mosquitto_publish() on an unconnected reconnect socket.
+    std::atomic<bool> connected_{false};
     // onDisconnect sets disconnected_ for finishProcess's bounded wait.
     std::mutex disconnectMu_;
     std::condition_variable disconnectCv_;
