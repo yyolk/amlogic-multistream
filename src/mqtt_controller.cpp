@@ -6,6 +6,11 @@
 #include "software_renderer.h"
 #include "stream_player.h"
 
+#if defined(AMLOGIC_AMCODEC)
+#include "amlogic_amcodec_decoder.h"
+#include "amvideo_renderer.h"
+#endif
+
 #include <mosquitto.h>
 
 #include <atomic>
@@ -158,14 +163,57 @@ int MqttController::start(int argc, char* argv[]) {
         return 1;
     }
 
-    SoftwareRenderer renderer(config_.renderDir);
+    std::unique_ptr<Renderer> renderer;
+    bool usingAmvideo = false;
+    if (config_.renderer == "amvideo") {
+#if defined(AMLOGIC_AMCODEC)
+        if (!config_.renderDir.empty()) {
+            std::cerr << "--render-dir is only valid with --renderer software\n";
+            return 1;
+        }
+        renderer = std::make_unique<AmvideoRenderer>();
+        usingAmvideo = true;
+#else
+        std::cerr << "AmvideoRenderer: requires GS-King X / CoreELEC "
+                     "(built without AMLOGIC_AMCODEC)\n";
+        return 1;
+#endif
+    } else if (config_.renderer == "software") {
+        renderer = std::make_unique<SoftwareRenderer>(config_.renderDir);
+    } else {
+        std::cerr << "Unsupported MQTT renderer '" << config_.renderer
+                  << "' (expected software or amvideo)\n";
+        return 1;
+    }
+
     DecoderFactory factory = decoderFactory_;
     if (!factory) {
-        factory = []() -> std::unique_ptr<DecoderBackend> { return std::make_unique<FfmpegDecoder>(); };
+        if (config_.decoder == "amlogic") {
+#if defined(AMLOGIC_AMCODEC)
+            factory = []() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<AmlogicAmcodecDecoder>();
+            };
+#else
+            std::cerr << "AmlogicAmcodecDecoder: requires GS-King X / CoreELEC "
+                         "(built without AMLOGIC_AMCODEC)\n";
+            return 1;
+#endif
+        } else if (config_.decoder == "software") {
+            factory = []() -> std::unique_ptr<DecoderBackend> {
+                return std::make_unique<FfmpegDecoder>();
+            };
+        } else {
+            std::cerr << "Unsupported MQTT decoder '" << config_.decoder
+                      << "' (expected software or amlogic)\n";
+            return 1;
+        }
     }
-    StreamPlayer player(manager_, renderer, std::move(factory), config_.viewportWidth, config_.viewportHeight);
+
+    StreamPlayer player(manager_, *renderer, std::move(factory), config_.viewportWidth,
+                        config_.viewportHeight);
     if (!player.init()) {
-        std::cerr << "Software presenter init failed\n";
+        std::cerr << (usingAmvideo ? "Amvideo presenter init failed\n"
+                                   : "Software presenter init failed\n");
         return 1;
     }
 
@@ -212,12 +260,14 @@ int MqttController::start(int argc, char* argv[]) {
     sigaddset(&signals, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-    // SoftwareRenderer has no scanout. Say so on stderr (unit-buffered) before
-    // any connect attempt, including the Kodi add-on's one-click Launch.
-    std::cerr << "MQTT software mode does not drive a display. Nothing from this player "
-                 "is shown until a DRM/KMS backend exists. Launch from the Kodi add-on "
-                 "stops Kodi with one remote click and puts no picture on screen. "
-                 "Stop this process to return to Kodi.\n";
+    if (!usingAmvideo) {
+        // SoftwareRenderer has no scanout. Say so on stderr (unit-buffered) before
+        // any connect attempt, including the Kodi add-on's one-click Launch.
+        std::cerr << "MQTT software mode does not drive a display. Nothing from this player "
+                     "is shown until a DRM/KMS backend exists. Launch from the Kodi add-on "
+                     "stops Kodi with one remote click and puts no picture on screen. "
+                     "Stop this process to return to Kodi.\n";
+    }
 
     // libmosquitto 2.0's threaded loop does not recover when the first
     // connect_async fails (connection refused or a lookup error). Retry on a
@@ -289,13 +339,17 @@ int MqttController::start(int argc, char* argv[]) {
     std::cout << "MQTT running. Each stream decodes on its own thread; this thread presents. "
                  "Broker I/O stays on the mosquitto thread. Commands on "
               << config_.prefix << "/cmd/# . Waiting for SIGINT, SIGTERM, or SIGHUP.\n";
-    std::cout << "This build does not start DRM/KMS or Amlogic hardware decode.\n";
+    if (usingAmvideo || config_.decoder == "amlogic") {
+        std::cout << "Amlogic stage-1 amcodec/amvideo mode active (single stream).\n";
+    } else {
+        std::cout << "This build does not start DRM/KMS or Amlogic hardware decode.\n";
+    }
 
     while (true) {
         if (authGiveUp_.load()) {
             std::cerr << "MQTT authentication failed after " << authRejects_.load()
                       << " attempts; exiting\n";
-            finishProcess(player, 1);
+            finishProcess(player, *renderer, 1);
         }
 
         player.tick(playing_.load());
@@ -310,11 +364,11 @@ int MqttController::start(int argc, char* argv[]) {
         }
         if (sig < 0 && errno != EAGAIN && errno != EINTR) {
             std::cerr << "sigtimedwait failed: " << std::strerror(errno) << "\n";
-            finishProcess(player, 1);
+            finishProcess(player, *renderer, 1);
         }
     }
 
-    finishProcess(player, 0);
+    finishProcess(player, *renderer, 0);
 }
 
 // Abort, queue the offline status, then join up to the deadline. getaddrinfo
@@ -328,7 +382,7 @@ int MqttController::start(int argc, char* argv[]) {
 // packets, whether the broker went away before the signal or during the
 // drain (AUDIT5 X1). exitCode is 0 for a signal and 1 for authentication
 // give-up or a failed sigtimedwait (AUDIT4 A2).
-void MqttController::finishProcess(StreamPlayer& player, int exitCode) {
+void MqttController::finishProcess(StreamPlayer& player, Renderer& renderer, int exitCode) {
     bool sent = false;
     {
         std::lock_guard<std::mutex> lock(closeMu_);
@@ -339,6 +393,7 @@ void MqttController::finishProcess(StreamPlayer& player, int exitCode) {
         sent = publishRaw(config_.prefix + "/status", offline, true);
     }
     player.drain(StreamPlayer::kExitJoinDeadline);
+    renderer.shutdown();
     if (sent) {
         {
             std::lock_guard<std::mutex> lock(disconnectMu_);
@@ -420,6 +475,10 @@ void MqttController::loadConfig(int argc, char* argv[]) {
             } else {
                 config_.renderDir = argv[++i];
             }
+        } else if (arg == "--decoder") {
+            take(config_.decoder);
+        } else if (arg == "--renderer") {
+            take(config_.renderer);
         }
     }
 
@@ -456,8 +515,10 @@ void MqttController::printUsage() const {
         << "  --mqtt-user USER\n"
         << "  --mqtt-pass PASS\n"
         << "  --mqtt-client-id ID\n"
-        << "  --viewport WxH       software viewport (default 1280x720)\n"
-        << "  --render-dir DIR     write PPM frames (default off)\n"
+        << "  --viewport WxH       viewport size (default 1280x720)\n"
+        << "  --render-dir DIR     write PPM frames (software renderer, default off)\n"
+        << "  --decoder KIND       software (default) or amlogic (requires -DAMLOGIC_AMCODEC=ON)\n"
+        << "  --renderer KIND      software (default) or amvideo (requires -DAMLOGIC_AMCODEC=ON)\n"
         << "  -h, --help\n"
         << "\n"
         << "The process connects, subscribes to <prefix>/cmd/#, and software-decodes\n"

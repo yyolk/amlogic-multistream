@@ -2063,6 +2063,53 @@ int main() {
             return 1;
         }
 
+        // Stage-1 Amlogic amcodec + amvideo flags fail closed on host:
+        // when built with default AMLOGIC_AMCODEC=OFF they report the option is
+        // off; when built with AMLOGIC_AMCODEC=ON they fail on missing
+        // libamcodec.so or /sys/class/video/axis.
+        {
+            const std::filesystem::path amOut = tmp.path() / "amcodec.out";
+            const std::filesystem::path amErr = tmp.path() / "amcodec.err";
+            const int amDec = run({player, "--decoder", "amlogic", "--renderer", "amvideo",
+                                   "--url", mp4.string(), "--frames", "1"},
+                                  amOut, amErr);
+            const std::string amErrText = readFile(amErr);
+#if defined(PLAYER_HAS_AMLOGIC_AMCODEC) && PLAYER_HAS_AMLOGIC_AMCODEC
+            if (amDec == 0 || amErrText.find("libamcodec.so") == std::string::npos) {
+                std::cerr << "amlogic decoder should fail on missing libamcodec.so on host (exit "
+                          << amDec << ")\n"
+                          << readFile(amOut) << amErrText;
+                return 1;
+            }
+#else
+            if (amDec == 0 || amErrText.find("AMLOGIC_AMCODEC") == std::string::npos) {
+                std::cerr << "amlogic decoder should fail closed when AMLOGIC_AMCODEC is off (exit "
+                          << amDec << ")\n"
+                          << readFile(amOut) << amErrText;
+                return 1;
+            }
+            const int amRend = run({player, "--renderer", "amvideo", "--url", mp4.string(), "--frames", "1"},
+                                   amOut, amErr);
+            const std::string amRendErr = readFile(amErr);
+            if (amRend == 0 || amRendErr.find("AMLOGIC_AMCODEC") == std::string::npos) {
+                std::cerr << "amvideo renderer should fail closed when AMLOGIC_AMCODEC is off (exit "
+                          << amRend << ")\n"
+                          << readFile(amOut) << amRendErr;
+                return 1;
+            }
+            const int mqttAm = run({player, "--mqtt-host", "127.0.0.1", "--decoder", "amlogic",
+                                    "--renderer", "amvideo"},
+                                   amOut, amErr);
+            const std::string mqttAmErr = readFile(amErr);
+            if (mqttAm == 0 || mqttAmErr.find("AMLOGIC_AMCODEC") == std::string::npos) {
+                std::cerr << "MQTT amcodec flags should fail closed when AMLOGIC_AMCODEC is off (exit "
+                          << mqttAm << ")\n"
+                          << readFile(amOut) << mqttAmErr;
+                return 1;
+            }
+#endif
+        }
+
         const int help = run({player, "--help", "--url", "example"}, out, err);
         const std::string helpText = readFile(out) + readFile(err);
         if (help != 0 || helpText.find("--render-dir") == std::string::npos) {

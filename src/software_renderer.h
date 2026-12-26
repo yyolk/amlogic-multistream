@@ -63,7 +63,7 @@ public:
     // Zero the RGB buffer without resetting the frame counter or writing a PPM.
     // No-op before a successful init(). Used when the set of cells changes or
     // playback stops, so a removed stream does not leave a stale cell.
-    void clearViewport();
+    void clearViewport() override;
 
     bool ready() const { return ready_; }
     int viewportWidth() const { return width_; }

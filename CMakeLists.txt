@@ -179,14 +179,63 @@ if(FFMPEG_FOUND)
     endif()
     add_test(NAME stream_player_stall COMMAND stream_player_stall_test)
     set_tests_properties(stream_player_stall PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+
+    # Host-side tests for AmlogicAmcodecDecoder: missing-library dlopen failure,
+    # missing-symbol dlopen failure, FakeAmcodecOps STREAM_TYPE_FRAME/BSF/DQBUF
+    # pumping, eventfd abort() unblocking, worker-thread quiesce() vs tick
+    # close(), and StreamPlayer + AmvideoRenderer integration. Compiled privately
+    # with AMLOGIC_AMCODEC=1 so host CI exercises the backend even while the
+    # player binary keeps AMLOGIC_AMCODEC=OFF.
+    add_executable(amlogic_amcodec_test
+        tests/amlogic_amcodec_test.cpp
+        src/amlogic_amcodec_decoder.cpp
+        src/amvideo_renderer.cpp
+        src/stream_player.cpp
+        src/stream_manager.cpp
+        src/layout_engine.cpp
+        src/software_renderer.cpp
+    )
+    target_include_directories(amlogic_amcodec_test SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_include_directories(amlogic_amcodec_test PRIVATE src)
+    if(FFMPEG_LIBRARY_DIRS)
+        target_link_directories(amlogic_amcodec_test PRIVATE ${FFMPEG_LIBRARY_DIRS})
+    endif()
+    target_link_libraries(amlogic_amcodec_test PRIVATE
+        ${FFMPEG_LIBRARIES}
+        ${CMAKE_DL_LIBS}
+        Threads::Threads
+    )
+    target_compile_definitions(amlogic_amcodec_test PRIVATE AMLOGIC_AMCODEC=1)
+    target_compile_options(amlogic_amcodec_test PRIVATE -Wall -Wextra -Wpedantic ${FFMPEG_CFLAGS_OTHER})
+    if(FFMPEG_CLI)
+        target_compile_definitions(amlogic_amcodec_test PRIVATE FFMPEG_CLI="${FFMPEG_CLI}")
+    else()
+        target_compile_definitions(amlogic_amcodec_test PRIVATE FFMPEG_CLI="")
+    endif()
+    add_test(NAME amlogic_amcodec COMMAND amlogic_amcodec_test)
+    set_tests_properties(amlogic_amcodec PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
 else()
     message(STATUS
         "Skipping ffmpeg_decoder test: need libavformat, libavcodec, libavutil, and libswscale")
 endif()
 
-# Off unless a GS-King X / CoreELEC build explicitly asks for /dev/dri.
-# CI and ctest leave it off. See src/drm_renderer.cpp.
+# AMLOGIC_DRM_KMS and AMLOGIC_AMCODEC default off. Turning them on compiles
+# the /dev/dri hook in DrmRenderer or the libamcodec + amvideo stage-1 backend.
+# Both require GS-King X / CoreELEC and are off in host builds and CI. The
+# default player binary does not open a DRM device, /dev/video10, or dlopen
+# libamcodec.so.
 option(AMLOGIC_DRM_KMS "Compile DRM/KMS /dev/dri hooks (requires GS-King X / CoreELEC)" OFF)
+option(AMLOGIC_AMCODEC "Compile Amlogic libamcodec + amvideo stage-1 backend (requires GS-King X / CoreELEC)" OFF)
+
+add_executable(amvideo_renderer_test
+    tests/amvideo_renderer_test.cpp
+    src/amvideo_renderer.cpp
+    src/layout_engine.cpp
+)
+target_include_directories(amvideo_renderer_test PRIVATE src)
+target_compile_definitions(amvideo_renderer_test PRIVATE AMLOGIC_AMCODEC=1)
+target_compile_options(amvideo_renderer_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME amvideo_renderer COMMAND amvideo_renderer_test)
 
 if(AMLOGIC_PLAYER_DEPS_FOUND)
     add_executable(amlogic-multistream
@@ -204,6 +253,13 @@ if(AMLOGIC_PLAYER_DEPS_FOUND)
     )
     if(AMLOGIC_DRM_KMS)
         target_compile_definitions(amlogic-multistream PRIVATE AMLOGIC_DRM_KMS=1)
+    endif()
+    if(AMLOGIC_AMCODEC)
+        target_sources(amlogic-multistream PRIVATE
+            src/amlogic_amcodec_decoder.cpp
+            src/amvideo_renderer.cpp
+        )
+        target_compile_definitions(amlogic-multistream PRIVATE AMLOGIC_AMCODEC=1)
     endif()
 
     target_include_directories(amlogic-multistream PRIVATE
@@ -225,8 +281,11 @@ if(AMLOGIC_PLAYER_DEPS_FOUND)
         ${DRM_LIBRARIES}
         Threads::Threads
     )
+    if(AMLOGIC_AMCODEC)
+        target_link_libraries(amlogic-multistream PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 
-    target_compile_options(amlogic-multistream PRIVATE ${FFMPEG_CFLAGS_OTHER} ${MOSQUITTO_CFLAGS_OTHER})
+    target_compile_options(amlogic-multistream PRIVATE -Wall -Wextra -Wpedantic ${FFMPEG_CFLAGS_OTHER} ${MOSQUITTO_CFLAGS_OTHER})
 
     # Runs the player against a local fixture. Skips when the ffmpeg CLI is
     # missing. Does not need /dev/dri; --renderer drm is expected to fail.
@@ -235,6 +294,11 @@ if(AMLOGIC_PLAYER_DEPS_FOUND)
     target_compile_definitions(present_smoke_test PRIVATE
         "PLAYER_BIN=\"$<TARGET_FILE:amlogic-multistream>\""
     )
+    if(AMLOGIC_AMCODEC)
+        target_compile_definitions(present_smoke_test PRIVATE PLAYER_HAS_AMLOGIC_AMCODEC=1)
+    else()
+        target_compile_definitions(present_smoke_test PRIVATE PLAYER_HAS_AMLOGIC_AMCODEC=0)
+    endif()
     if(FFMPEG_CLI)
         target_compile_definitions(present_smoke_test PRIVATE "FFMPEG_CLI=\"${FFMPEG_CLI}\"")
     else()
@@ -269,6 +333,13 @@ if(AMLOGIC_PLAYER_DEPS_FOUND)
         src/stream_manager.cpp
         src/layout_engine.cpp
     )
+    if(AMLOGIC_AMCODEC)
+        target_sources(mqtt_exit_test PRIVATE
+            src/amlogic_amcodec_decoder.cpp
+            src/amvideo_renderer.cpp
+        )
+        target_compile_definitions(mqtt_exit_test PRIVATE AMLOGIC_AMCODEC=1)
+    endif()
     target_include_directories(mqtt_exit_test PRIVATE
         ${FFMPEG_INCLUDE_DIRS}
         ${MOSQUITTO_INCLUDE_DIRS}

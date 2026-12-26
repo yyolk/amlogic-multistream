@@ -2,7 +2,7 @@
 
 #include "decoder_backend.h"
 #include "layout_engine.h"
-#include "software_renderer.h"
+#include "renderer.h"
 #include "stream_manager.h"
 
 #include <chrono>
@@ -34,12 +34,13 @@
 // give-up or a failed sigtimedwait. The destructor does not join that worker.
 //
 // Only http:// and https:// URLs are opened. A local file URL never reaches
-// the factory, and a backend that reports isHardware() is closed.
-// restartGeneration retires that decoder. The replacement open waits until
-// the retired worker is done. A stuck getaddrinfo ignores abort and stays
-// on the reaper, so another open for the same id is not started while it
-// is there (AUDIT4 A3). playing == false retires every decoder and clears
-// the viewport; the following start waits the same way.
+// the factory, and a backend whose outputFormat() is rejected by
+// Renderer::accepts() is closed. restartGeneration retires that decoder. The
+// replacement open waits until the retired worker is done. A stuck getaddrinfo
+// or a stuck quiesce() ignores abort and stays on the reaper, so another open
+// for the same id is not started while it is there (AUDIT4 A3). playing == false
+// retires every decoder and clears the viewport; the following start waits the
+// same way.
 //
 // Adding and removing streams under new ids would still stack one stuck
 // thread per id (AUDIT5 F3). While kMaxBusyRetired workers on the reaper are
@@ -57,7 +58,7 @@ public:
     using DecoderFactory = std::function<std::unique_ptr<DecoderBackend>()>;
 
     StreamPlayer(StreamManager& streams,
-                 SoftwareRenderer& renderer,
+                 Renderer& renderer,
                  DecoderFactory factory,
                  int viewportWidth = kDefaultViewportWidth,
                  int viewportHeight = kDefaultViewportHeight);
@@ -99,10 +100,12 @@ public:
     bool ready() const { return ready_; }
 
 private:
-    // Bytes copied out of a DecodedFrame so the decode thread can read the
-    // next frame. Plane pointers in view() stay valid for the life of this
-    // object.
+    // Frame payload transferred from the decode thread to the tick thread so
+    // the decode thread can read the next frame. For Yuv420p, plane bytes are
+    // copied; for DrmPrime, the descriptor and ownership token are moved; for
+    // SelfPresented, only metadata is carried.
     struct OwnedFrame {
+        FramePixelFormat format = FramePixelFormat::Unknown;
         int width = 0;
         int height = 0;
         int linesize[3] = {};
@@ -110,10 +113,12 @@ private:
         int time_base_den = 0;
         int64_t pts = kDecodedFrameNoPts;
         std::vector<uint8_t> plane[3];
+        DrmPrimeDesc drm;
+        std::shared_ptr<const void> hold;
 
         DecodedFrame view() const {
             DecodedFrame frame;
-            frame.format = FramePixelFormat::Yuv420p;
+            frame.format = format;
             frame.width = width;
             frame.height = height;
             frame.pts = pts;
@@ -123,6 +128,8 @@ private:
                 frame.data[i] = plane[i].empty() ? nullptr : plane[i].data();
                 frame.linesize[i] = linesize[i];
             }
+            frame.drm = drm;
+            frame.hold = hold;
             return frame;
         }
     };
@@ -171,7 +178,7 @@ private:
     };
 
     static bool urlAllowed(const std::string& url);
-    static bool copyOwned(const DecodedFrame& src, OwnedFrame& dst);
+    static bool takeOwned(DecodedFrame&& src, OwnedFrame& dst);
     void requestStop(Worker& worker);
     void retireWorker(Session& session);
     void reapFinished();
@@ -188,7 +195,7 @@ private:
                                    const std::vector<StreamInfo>& streams);
 
     StreamManager& streams_;
-    SoftwareRenderer& renderer_;
+    Renderer& renderer_;
     DecoderFactory factory_;
     int width_ = 0;
     int height_ = 0;

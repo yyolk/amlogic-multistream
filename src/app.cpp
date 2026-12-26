@@ -7,6 +7,13 @@
 #include "software_renderer.h"
 #include "stream_manager.h"
 
+#if defined(AMLOGIC_AMCODEC)
+#include "amlogic_amcodec_decoder.h"
+#include "amvideo_renderer.h"
+#endif
+
+#include <atomic>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -16,6 +23,19 @@
 
 namespace {
 
+#if defined(AMLOGIC_AMCODEC)
+std::atomic<AmlogicAmcodecDecoder*> gSignalAmcodec{nullptr};
+volatile sig_atomic_t gDecodeSignalReceived = 0;
+
+void handleDecodeSignal(int) {
+    gDecodeSignalReceived = 1;
+    AmlogicAmcodecDecoder* dec = gSignalAmcodec.load(std::memory_order_acquire);
+    if (dec != nullptr) {
+        dec->abortFromSignal();
+    }
+}
+#endif
+
 const char* programName(int argc, char* argv[]) {
     if (argc > 0 && argv != nullptr && argv[0] != nullptr && argv[0][0] != '\0') {
         return argv[0];
@@ -23,7 +43,8 @@ const char* programName(int argc, char* argv[]) {
     return "amlogic-multistream";
 }
 
-enum class PresenterKind { Software, Drm };
+enum class DecoderKind { Software, Amlogic };
+enum class PresenterKind { Software, Drm, Amvideo };
 
 void printDecodeUsage(const char* argv0) {
     std::cerr
@@ -31,12 +52,14 @@ void printDecodeUsage(const char* argv0) {
         << "  " << argv0 << " [--mqtt-host HOST ...]\n"
         << "      Connect to MQTT and run until SIGINT/SIGTERM. See docs/mqtt.md.\n"
         << "  " << argv0 << " --url <hls-or-media-url> [--frames N]\n"
-        << "      [--renderer software|drm] [--render-dir DIR]\n"
-        << "      Software-decode one HLS, HTTP, or file URL and present N frames\n"
+        << "      [--decoder software|amlogic] [--renderer software|drm|amvideo] [--render-dir DIR]\n"
+        << "      Decode one HLS, HTTP, or file URL and present N frames\n"
         << "      (default 5). MQTT is not started.\n"
-        << "      The default renderer is software: an RGB buffer, optional PPM\n"
-        << "      files in DIR, and no /dev/dri. --renderer drm requires\n"
-        << "      GS-King X / CoreELEC and a build with -DAMLOGIC_DRM_KMS=ON.\n";
+        << "      The default decoder/renderer is software: CPU FFmpeg decode into an\n"
+        << "      RGB buffer, optional PPM files in DIR, and no /dev/dri.\n"
+        << "      --renderer drm requires GS-King X / CoreELEC and -DAMLOGIC_DRM_KMS=ON.\n"
+        << "      --decoder amlogic and --renderer amvideo require GS-King X / CoreELEC\n"
+        << "      and a build with -DAMLOGIC_AMCODEC=ON.\n";
 }
 
 // Decode mode is selected when a decode flag is present. Other arguments are
@@ -46,12 +69,15 @@ bool parseDecodeArgs(int argc,
                      std::string& url,
                      int& frames,
                      std::string& renderDir,
+                     DecoderKind& decoderKind,
                      PresenterKind& presenter,
                      bool& help) {
     frames = 5;
     help = false;
+    decoderKind = DecoderKind::Software;
     presenter = PresenterKind::Software;
     bool frames_set = false;
+    bool decoder_set = false;
     bool presenter_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i] != nullptr ? argv[i] : "";
@@ -94,6 +120,22 @@ bool parseDecodeArgs(int argc,
             }
             continue;
         }
+        if (arg == "--decoder") {
+            if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                return false;
+            }
+            const std::string value = argv[++i];
+            if (value == "software") {
+                decoderKind = DecoderKind::Software;
+            } else if (value == "amlogic") {
+                decoderKind = DecoderKind::Amlogic;
+            } else {
+                std::cerr << "Unknown decoder '" << value << "' (expected software or amlogic)\n";
+                return false;
+            }
+            decoder_set = true;
+            continue;
+        }
         if (arg == "--renderer") {
             if (i + 1 >= argc || argv[i + 1] == nullptr) {
                 return false;
@@ -103,8 +145,11 @@ bool parseDecodeArgs(int argc,
                 presenter = PresenterKind::Software;
             } else if (value == "drm") {
                 presenter = PresenterKind::Drm;
+            } else if (value == "amvideo") {
+                presenter = PresenterKind::Amvideo;
             } else {
-                std::cerr << "Unknown renderer '" << value << "' (expected software or drm)\n";
+                std::cerr << "Unknown renderer '" << value
+                          << "' (expected software, drm, or amvideo)\n";
                 return false;
             }
             presenter_set = true;
@@ -113,7 +158,7 @@ bool parseDecodeArgs(int argc,
         std::cerr << "Unexpected argument in --url mode: " << arg << "\n";
         return false;
     }
-    if (presenter == PresenterKind::Drm && !renderDir.empty()) {
+    if (presenter != PresenterKind::Software && !renderDir.empty()) {
         std::cerr << "--render-dir is only valid with --renderer software\n";
         return false;
     }
@@ -121,26 +166,36 @@ bool parseDecodeArgs(int argc,
         std::cerr << "--frames requires --url\n";
         return false;
     }
-    if ((presenter_set || !renderDir.empty()) && url.empty() && !help) {
-        std::cerr << "renderer flags require --url\n";
+    if ((decoder_set || presenter_set || !renderDir.empty()) && url.empty() && !help) {
+        std::cerr << "renderer/decoder flags require --url\n";
         return false;
     }
     return true;
 }
 
 bool wantsDecodeMode(int argc, char* argv[]) {
+    bool hasMqttFlag = false;
+    bool hasDecodeHint = false;
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr) {
             continue;
         }
         const std::string arg = argv[i];
-        // --render-dir and --viewport belong to MQTT mode unless --url (or
-        // another decode-only flag) selected the one-shot path.
-        if (arg == "--url" || arg == "--frames" || arg == "--renderer") {
+        if (arg == "--url" || arg == "--frames") {
             return true;
         }
+        if (arg == "--mqtt-host" || arg == "--mqtt-port" || arg == "--mqtt-prefix" ||
+            arg == "--mqtt-user" || arg == "--mqtt-pass" || arg == "--mqtt-client-id" ||
+            arg == "--viewport") {
+            hasMqttFlag = true;
+        }
+        if (arg == "--renderer" || arg == "--decoder") {
+            hasDecodeHint = true;
+        }
     }
-    return false;
+    // Without --url/--frames, --renderer/--decoder stay on decode mode unless
+    // MQTT flags explicitly select MQTT mode.
+    return hasDecodeHint && !hasMqttFlag;
 }
 
 uint32_t sampleChecksum(const DecodedFrame& frame) {
@@ -178,27 +233,56 @@ bool urlIsLocalFileSource(const std::string& url) {
     return slash != std::string::npos && slash < colon;
 }
 
-// Single-stream software decode, then one Renderer::present() per frame.
-// The default presenter is SoftwareRenderer, which does not open /dev/dri.
-// DrmRenderer is selected only with --renderer drm and requires GS-King X /
-// CoreELEC. MQTT is not started on this path.
-int decodeUrl(const std::string& url, int frames, PresenterKind presenter, const std::string& renderDir) {
-    std::cout << "Software decode isHardware=0 url=" << url << "\n";
-    FfmpegDecoder decoder;
-    // CLI --url is the local-file allowance only for a scheme-less path or
-    // file: / file:// (fixture tests, a path on disk). Nested remote forms
-    // such as hls+http:// leave the flag off so a playlist file:// segment
-    // stays rejected, same as MQTT add.
-    if (urlIsLocalFileSource(url)) {
-        decoder.setAllowLocalFile(true);
-    }
-    if (!decoder.open(url)) {
+// Single-stream decode, then one Renderer::present() per frame.
+// The default decoder/presenter is software (no /dev/dri, no libamcodec).
+// --renderer drm requires -DAMLOGIC_DRM_KMS=ON; --decoder amlogic and
+// --renderer amvideo require -DAMLOGIC_AMCODEC=ON and GS-King X / CoreELEC.
+// MQTT is not started on this path.
+int decodeUrl(const std::string& url,
+              int frames,
+              DecoderKind decoderKind,
+              PresenterKind presenter,
+              const std::string& renderDir) {
+    if (decoderKind == DecoderKind::Amlogic) {
+#if !defined(AMLOGIC_AMCODEC)
+        std::cerr << "AmlogicAmcodecDecoder: requires GS-King X / CoreELEC "
+                     "(built without AMLOGIC_AMCODEC)\n";
         return 1;
+#endif
     }
-    if (decoder.isHardware()) {
-        std::cerr << "FfmpegDecoder reported hardware; the software path must not\n";
-        decoder.close();
+    if (presenter == PresenterKind::Amvideo) {
+#if !defined(AMLOGIC_AMCODEC)
+        std::cerr << "AmvideoRenderer: requires GS-King X / CoreELEC "
+                     "(built without AMLOGIC_AMCODEC)\n";
         return 1;
+#endif
+    }
+
+    std::unique_ptr<DecoderBackend> decoder;
+#if defined(AMLOGIC_AMCODEC)
+    AmlogicAmcodecDecoder* amcodecDecoder = nullptr;
+#endif
+    if (decoderKind == DecoderKind::Amlogic) {
+#if defined(AMLOGIC_AMCODEC)
+        std::cout << "Amlogic amcodec decode isHardware=1 url=" << url << "\n";
+        auto owned = std::make_unique<AmlogicAmcodecDecoder>();
+        if (urlIsLocalFileSource(url)) {
+            owned->setAllowLocalFile(true);
+        }
+        amcodecDecoder = owned.get();
+        decoder = std::move(owned);
+#endif
+    } else {
+        std::cout << "Software decode isHardware=0 url=" << url << "\n";
+        auto owned = std::make_unique<FfmpegDecoder>();
+        // CLI --url is the local-file allowance only for a scheme-less path or
+        // file: / file:// (fixture tests, a path on disk). Nested remote forms
+        // such as hls+http:// leave the flag off so a playlist file:// segment
+        // stays rejected, same as MQTT add.
+        if (urlIsLocalFileSource(url)) {
+            owned->setAllowLocalFile(true);
+        }
+        decoder = std::move(owned);
     }
 
     std::unique_ptr<Renderer> renderer;
@@ -206,6 +290,11 @@ int decodeUrl(const std::string& url, int frames, PresenterKind presenter, const
     if (presenter == PresenterKind::Drm) {
         std::cout << "Presenter drm requires GS-King X / CoreELEC\n";
         renderer = std::make_unique<DrmRenderer>();
+    } else if (presenter == PresenterKind::Amvideo) {
+#if defined(AMLOGIC_AMCODEC)
+        std::cout << "Presenter amvideo (/sys/class/video/axis)\n";
+        renderer = std::make_unique<AmvideoRenderer>();
+#endif
     } else {
         auto owned = std::make_unique<SoftwareRenderer>(renderDir);
         software = owned.get();
@@ -213,42 +302,111 @@ int decodeUrl(const std::string& url, int frames, PresenterKind presenter, const
         std::cout << "Presenter software (no /dev/dri)\n";
     }
 
+    if (!renderer->accepts(decoder->outputFormat())) {
+        std::cerr << "Selected renderer does not accept decoder output format\n";
+        return 1;
+    }
+
+    if (!decoder->open(url)) {
+        return 1;
+    }
+    if (decoderKind == DecoderKind::Software && decoder->isHardware()) {
+        std::cerr << "FfmpegDecoder reported hardware; the software path must not\n";
+        decoder->close();
+        return 1;
+    }
+
+#if defined(AMLOGIC_AMCODEC)
+    struct sigaction prevInt {};
+    struct sigaction prevTerm {};
+    bool signalInstalled = false;
+    if (amcodecDecoder != nullptr) {
+        gDecodeSignalReceived = 0;
+        gSignalAmcodec.store(amcodecDecoder, std::memory_order_release);
+        struct sigaction sa {};
+        sa.sa_handler = &handleDecodeSignal;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGINT, &sa, &prevInt) == 0 && sigaction(SIGTERM, &sa, &prevTerm) == 0) {
+            signalInstalled = true;
+        }
+    }
+    auto restoreSignals = [&]() {
+        if (amcodecDecoder != nullptr) {
+            gSignalAmcodec.store(nullptr, std::memory_order_release);
+            if (signalInstalled) {
+                sigaction(SIGINT, &prevInt, nullptr);
+                sigaction(SIGTERM, &prevTerm, nullptr);
+                signalInstalled = false;
+            }
+        }
+    };
+#else
+    auto restoreSignals = []() {};
+#endif
+
     DecodedFrame frame;
     LayoutEngine::Rect tile;
     bool rendererReady = false;
     int got = 0;
     for (int i = 0; i < frames; ++i) {
-        if (!decoder.readFrame(frame)) {
+        if (!decoder->readFrame(frame)) {
             break;
         }
-        if (!frameLooksComplete(frame)) {
-            std::cerr << "Decoded frame " << i << " " << frame.width << "x" << frame.height
-                      << " cannot be presented\n";
+        if (frame.format == FramePixelFormat::Yuv420p) {
+            if (!frameLooksComplete(frame)) {
+                std::cerr << "Decoded frame " << i << " " << frame.width << "x" << frame.height
+                          << " cannot be presented\n";
+                restoreSignals();
+                renderer->shutdown();
+                decoder->close();
+                return 1;
+            }
+            std::cout << "frame " << got << " " << frame.width << "x" << frame.height
+                      << " fmt=yuv420p pts=";
+            if (frame.pts == kDecodedFrameNoPts) {
+                std::cout << "none";
+            } else {
+                std::cout << frame.pts;
+            }
+            std::cout << " tb=" << frame.time_base_num << "/" << frame.time_base_den
+                      << " ysum=" << sampleChecksum(frame) << "\n";
+        } else if (frame.format == FramePixelFormat::SelfPresented) {
+            if (frame.width <= 0 || frame.height <= 0) {
+                std::cerr << "Decoded frame " << i << " has invalid dimensions\n";
+                restoreSignals();
+                renderer->shutdown();
+                decoder->close();
+                return 1;
+            }
+            std::cout << "frame " << got << " " << frame.width << "x" << frame.height
+                      << " fmt=self-presented pts=";
+            if (frame.pts == kDecodedFrameNoPts) {
+                std::cout << "none";
+            } else {
+                std::cout << frame.pts;
+            }
+            std::cout << " tb=" << frame.time_base_num << "/" << frame.time_base_den << "\n";
+        } else {
+            std::cerr << "Decoded frame " << i << " has unsupported pixel format\n";
+            restoreSignals();
             renderer->shutdown();
-            decoder.close();
+            decoder->close();
             return 1;
         }
-        std::cout << "frame " << got << " " << frame.width << "x" << frame.height
-                  << " fmt=yuv420p pts=";
-        if (frame.pts == kDecodedFrameNoPts) {
-            std::cout << "none";
-        } else {
-            std::cout << frame.pts;
-        }
-        std::cout << " tb=" << frame.time_base_num << "/" << frame.time_base_den
-                  << " ysum=" << sampleChecksum(frame) << "\n";
 
         if (!rendererReady) {
             if (!renderer->init(frame.width, frame.height)) {
+                restoreSignals();
                 renderer->shutdown();
-                decoder.close();
+                decoder->close();
                 return 1;
             }
             const LayoutEngine::Result layout = LayoutEngine::compute(frame.width, frame.height, 1);
             if (!layout.ok || layout.tiles.size() != 1) {
                 std::cerr << "LayoutEngine failed for one stream\n";
+                restoreSignals();
                 renderer->shutdown();
-                decoder.close();
+                decoder->close();
                 return 1;
             }
             tile = layout.tiles[0].rect;
@@ -258,10 +416,12 @@ int decodeUrl(const std::string& url, int frames, PresenterKind presenter, const
         }
         if (!renderer->present(frame, tile)) {
             std::cerr << "present failed for frame " << got << "\n";
+            restoreSignals();
             renderer->shutdown();
-            decoder.close();
+            decoder->close();
             return 1;
         }
+        renderer->commit();
         std::cout << "presented " << got << " tile=" << tile.x << "," << tile.y << "+" << tile.width
                   << "x" << tile.height;
         if (software != nullptr) {
@@ -273,8 +433,15 @@ int decodeUrl(const std::string& url, int frames, PresenterKind presenter, const
         std::cout << "\n";
         ++got;
     }
+    restoreSignals();
     renderer->shutdown();
-    decoder.close();
+    decoder->close();
+#if defined(AMLOGIC_AMCODEC)
+    if (gDecodeSignalReceived != 0) {
+        std::cout << "Stopped on signal after " << got << " frame(s)\n";
+        return 0;
+    }
+#endif
     if (got < 1) {
         std::cerr << "Opened but decoded 0 frames from " << url << "\n";
         return 1;
@@ -290,9 +457,10 @@ int App::run(int argc, char* argv[]) {
         std::string url;
         int frames = 5;
         std::string renderDir;
+        DecoderKind decoderKind = DecoderKind::Software;
         PresenterKind presenter = PresenterKind::Software;
         bool help = false;
-        if (!parseDecodeArgs(argc, argv, url, frames, renderDir, presenter, help)) {
+        if (!parseDecodeArgs(argc, argv, url, frames, renderDir, decoderKind, presenter, help)) {
             printDecodeUsage(programName(argc, argv));
             return 2;
         }
@@ -305,7 +473,7 @@ int App::run(int argc, char* argv[]) {
             printDecodeUsage(programName(argc, argv));
             return 2;
         }
-        return decodeUrl(url, frames, presenter, renderDir);
+        return decodeUrl(url, frames, decoderKind, presenter, renderDir);
     }
 
     std::cout << "App::run\n";

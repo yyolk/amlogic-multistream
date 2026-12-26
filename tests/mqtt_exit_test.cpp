@@ -1027,6 +1027,175 @@ void testStartupAuthExitCode(Broker& broker, int port, const std::string& dir) {
     }
 }
 
+// Stage-1 shutdown check (issue #65): a decoder whose open() and readFrame()
+// succeed and whose quiesce() blocks (stand-in for a wedged codec_close) must
+// still publish retained offline status with the stream table intact and exit
+// 0 within the launch-coreelec SIGTERM budget.
+class QuiescingStallDecoder : public DecoderBackend {
+public:
+    explicit QuiescingStallDecoder(std::string readyPath, std::string quiescePath)
+        : readyPath_(std::move(readyPath)), quiescePath_(std::move(quiescePath)) {
+        y_.assign(16 * 16, 235);
+        u_.assign(8 * 8, 128);
+        v_.assign(8 * 8, 128);
+    }
+
+    bool open(const std::string&) override {
+        opened_ = true;
+        std::ofstream out(readyPath_);
+        out << "opened\n";
+        return true;
+    }
+
+    void abort() override { aborted_.store(true, std::memory_order_release); }
+
+    void quiesce() override {
+        if (!opened_) {
+            return;
+        }
+        {
+            std::ofstream out(quiescePath_);
+            out << "quiescing\n";
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+    }
+
+    void close() override { opened_ = false; }
+    bool isHardware() const override { return false; }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_ || aborted_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        frame = DecodedFrame{};
+        frame.format = FramePixelFormat::Yuv420p;
+        frame.width = 16;
+        frame.height = 16;
+        frame.data[0] = y_.data();
+        frame.data[1] = u_.data();
+        frame.data[2] = v_.data();
+        frame.linesize[0] = 16;
+        frame.linesize[1] = 8;
+        frame.linesize[2] = 8;
+        return true;
+    }
+
+private:
+    std::string readyPath_;
+    std::string quiescePath_;
+    std::atomic<bool> aborted_{false};
+    bool opened_ = false;
+    std::vector<uint8_t> y_;
+    std::vector<uint8_t> u_;
+    std::vector<uint8_t> v_;
+};
+
+void testSigtermStuckInQuiesce(Broker& broker, int port, const std::string& dir) {
+    if (!broker.start(port, true)) {
+        fail("quiesce-SIGTERM: broker did not start");
+        return;
+    }
+    const std::string prefix = "stage1-quiesce";
+    const std::string ready = dir + "/quiesce-open";
+    const std::string quiesceEntered = dir + "/quiesce-entered";
+    const std::string outPath = dir + "/quiesce.out";
+    const std::string errPath = dir + "/quiesce.err";
+    unlink(ready.c_str());
+    unlink(quiesceEntered.c_str());
+
+    std::cout.flush();
+    std::cerr.flush();
+    const pid_t pid = fork();
+    if (pid < 0) {
+        fail("quiesce-SIGTERM: fork failed");
+        return;
+    }
+    if (pid == 0) {
+        FILE* out = freopen(outPath.c_str(), "w", stdout);
+        FILE* err = freopen(errPath.c_str(), "w", stderr);
+        if (out == nullptr || err == nullptr) {
+            _exit(9);
+        }
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        std::setvbuf(stderr, nullptr, _IOLBF, 0);
+        std::cout << std::unitbuf;
+        std::cerr << std::unitbuf;
+        std::vector<std::string> storage = {
+            "mqtt_exit_test",
+            "--mqtt-host", "127.0.0.1",
+            "--mqtt-port", std::to_string(port),
+            "--mqtt-prefix", prefix,
+            "--mqtt-client-id", "stage1-quiesce-client",
+            "--viewport", "32x16",
+        };
+        std::vector<char*> argv;
+        for (auto& s : storage) {
+            argv.push_back(s.data());
+        }
+        argv.push_back(nullptr);
+        StreamManager manager;
+        MqttController mqtt(manager, [ready, quiesceEntered]() -> std::unique_ptr<DecoderBackend> {
+            return std::make_unique<QuiescingStallDecoder>(ready, quiesceEntered);
+        });
+        const int rc = mqtt.start(static_cast<int>(argv.size() - 1), argv.data());
+        _exit(rc);
+    }
+
+    if (!waitUntil([&] { return fileContains(outPath, "subscribed to"); }, 5000)) {
+        fail("quiesce-SIGTERM: player did not subscribe");
+        dumpFile(outPath);
+        dumpFile(errPath);
+        kill(pid, SIGKILL);
+        waitExit(pid, 1000);
+        return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const std::string base = prefix + "/cmd/";
+    if (!publish(port, base + "add", "{\"id\":\"cam1\",\"url\":\"http://example/live.m3u8\"}") ||
+        !publish(port, base + "start", "{}")) {
+        fail("quiesce-SIGTERM: command publish failed");
+        kill(pid, SIGKILL);
+        waitExit(pid, 1000);
+        return;
+    }
+    if (!waitUntil([&] { return access(ready.c_str(), F_OK) == 0; }, 5000)) {
+        fail("quiesce-SIGTERM: decoder did not open");
+        dumpFile(outPath);
+        dumpFile(errPath);
+        kill(pid, SIGKILL);
+        waitExit(pid, 1000);
+        return;
+    }
+    if (kill(pid, SIGTERM) != 0) {
+        fail("quiesce-SIGTERM: kill failed");
+        waitExit(pid, 1000);
+        return;
+    }
+    const Exit result = waitExit(pid, 6000);
+    std::cout << "quiesce-sigterm elapsedMs=" << result.elapsedMs << " code=" << result.code << "\n";
+    if (!result.exited || result.code != 0 || result.elapsedMs < 1500 || result.elapsedMs > 5000) {
+        fail("quiesce-SIGTERM: expected exit 0 between 1500 and 5000 ms, got exited=" +
+             std::to_string(result.exited) + " code=" + std::to_string(result.code) +
+             " elapsedMs=" + std::to_string(result.elapsedMs));
+        dumpFile(outPath);
+        dumpFile(errPath);
+    }
+    if (access(quiesceEntered.c_str(), F_OK) != 0) {
+        fail("quiesce-SIGTERM: worker did not enter quiesce() on SIGTERM");
+        dumpFile(outPath);
+        dumpFile(errPath);
+    }
+    const std::string status = readRetained(port, prefix + "/status");
+    std::cout << "quiesce-sigterm retained=" << status << "\n";
+    if (status.find("\"online\":false") == std::string::npos ||
+        status.find("\"playing\":true") == std::string::npos ||
+        status.find("\"id\":\"cam1\"") == std::string::npos) {
+        fail("quiesce-SIGTERM: retained status lost stream table: " + status);
+        dumpFile(outPath);
+        dumpFile(errPath);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1065,6 +1234,7 @@ int main() {
         testAuthGiveUpBounded(broker, port, dir);
         testStartupAuthExitCode(broker, port, dir);
         testStartupStalledLookup(dir);
+        testSigtermStuckInQuiesce(broker, port, dir);
     }
     mosquitto_lib_cleanup();
     if (g_failures != 0) {
