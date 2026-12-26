@@ -3,12 +3,10 @@
 #include "layout_engine.h"
 #include "software_renderer.h"
 
-#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <new>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -372,16 +370,6 @@ bool StreamPlayer::drain(std::chrono::milliseconds deadline) {
         }
         worker.cv.wait_until(lock, deadlineAt, [&] { return worker.done; });
     }
-}
-
-void StreamPlayer::exitIfBusy(std::chrono::milliseconds deadline, int exitCode) {
-    if (drain(deadline)) {
-        return;
-    }
-    std::cout.flush();
-    std::cerr.flush();
-    std::fflush(nullptr);
-    _exit(exitCode);
 }
 
 void StreamPlayer::dropMissing(const std::vector<StreamInfo>& streams) {

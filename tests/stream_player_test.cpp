@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -290,8 +291,9 @@ void checkSample(const TickSample& sample, int tickBoundMs, const char* what) {
     }
 }
 
-// Child process: closeAll + exitIfBusy must _exit(0) while open() is still
-// asleep. Returns only if that did not happen.
+// Child process: closeAll + bounded drain must return false while open() is
+// still asleep, letting the finishProcess-style _exit(0) finish without
+// running ~StreamPlayer.
 [[noreturn]] void stuckExitChild() {
     auto gate = std::make_shared<StallGate>();
     gate->blockFor = std::chrono::milliseconds(5000);
@@ -318,8 +320,13 @@ void checkSample(const TickSample& sample, int tickBoundMs, const char* what) {
         _exit(3);
     }
     player.closeAll();
-    player.exitIfBusy(std::chrono::milliseconds(150));
-    _exit(2);
+    if (player.drain(std::chrono::milliseconds(150))) {
+        _exit(2);
+    }
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    _exit(0);
 }
 
 void testUninterruptibleOpen() {
@@ -394,13 +401,8 @@ void testUninterruptibleOpen() {
     CHECK(gate->maxInFlight.load() <= 1);
     CHECK(gate->inFlight.load() <= 1);
     gate->release.store(true);
-    const bool drained = player.drain(std::chrono::milliseconds(2000));
-    CHECK(drained);
-    // exitIfBusy _exit(0)s when a worker is still blocked. Only call it after
-    // the sleep has been released, so a failed drain cannot hide check failures.
-    if (drained) {
-        player.exitIfBusy(std::chrono::milliseconds(200));
-    }
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(player.drain(std::chrono::milliseconds(0)));
 
     const pid_t pid = fork();
     CHECK(pid >= 0);
@@ -1297,8 +1299,8 @@ void testLifecycleStopRetiresEveryDecoder() {
 // abort(), and then wedges inside quiesce() (stand-in for a hung codec_close).
 // The other tile must keep presenting on the tick thread, quiesce() must run
 // on the worker thread (never tick), close() must wait for quiesce(), restart
-// and churn must obey A3/F3 caps, drain() must return false, and exitIfBusy()
-// must _exit within its deadline.
+// and churn must obey A3/F3 caps, and drain() must return false within its
+// deadline so finishProcess-style _exit avoids blocking in ~StreamPlayer.
 struct QuiesceGate {
     std::mutex mu;
     std::condition_variable cv;
@@ -1495,8 +1497,9 @@ void testQuiescingStallAndReaper() {
         }));
     }
 
-    // 3. exitIfBusy() in a forked child with a worker stuck in quiesce() must
-    //    _exit(0) within its deadline rather than blocking in ~StreamPlayer.
+    // 3. Bounded drain() in a forked child with a worker stuck in quiesce()
+    //    must return false within its deadline so _exit(0) finishes without
+    //    blocking in ~StreamPlayer.
     {
         const auto start = std::chrono::steady_clock::now();
         const pid_t pid = fork();
@@ -1520,8 +1523,13 @@ void testQuiescingStallAndReaper() {
             }
             player.closeAll();
             until([&] { return gate->quiesceEntered.load() >= 1; }, 1000);
-            player.exitIfBusy(std::chrono::milliseconds(150), 0);
-            _exit(4);
+            if (player.drain(std::chrono::milliseconds(150))) {
+                _exit(4);
+            }
+            std::cout.flush();
+            std::cerr.flush();
+            std::fflush(nullptr);
+            _exit(0);
         }
         int status = 0;
         CHECK(waitpid(pid, &status, 0) == pid);
