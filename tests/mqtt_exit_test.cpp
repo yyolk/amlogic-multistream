@@ -1027,6 +1027,245 @@ void testStartupAuthExitCode(Broker& broker, int port, const std::string& dir) {
     }
 }
 
+pid_t spawnCustomConfig(const std::vector<std::pair<std::string, std::string>>& envVars,
+                        const std::vector<std::string>& extraArgs,
+                        const std::string& outPath,
+                        const std::string& errPath) {
+    std::cout.flush();
+    std::cerr.flush();
+    fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid != 0) {
+        return pid;
+    }
+    FILE* out = freopen(outPath.c_str(), "w", stdout);
+    FILE* err = freopen(errPath.c_str(), "w", stderr);
+    if (out == nullptr || err == nullptr) {
+        _exit(9);
+    }
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
+    unsetenv("MQTT_HOST");
+    unsetenv("MQTT_PORT");
+    unsetenv("MQTT_TOPIC_PREFIX");
+    unsetenv("MQTT_USERNAME");
+    unsetenv("MQTT_PASSWORD");
+    unsetenv("MQTT_CLIENT_ID");
+    for (const auto& [key, val] : envVars) {
+        setenv(key.c_str(), val.c_str(), 1);
+    }
+
+    std::vector<std::string> args = {"mqtt-exit-test"};
+    args.insert(args.end(), extraArgs.begin(), extraArgs.end());
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (std::string& arg : args) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    StreamManager manager;
+    MqttController mqtt(manager);
+    const int rc = mqtt.start(static_cast<int>(argv.size() - 1), argv.data());
+    _exit(rc);
+}
+
+// Nit H1 (#80): invalid MQTT host or topic prefix from CLI flags or non-empty
+// environment variables must fail with exit 1 instead of falling back to
+// defaults, while unset/empty MQTT_HOST and MQTT_TOPIC_PREFIX keep defaults.
+void testInvalidHostAndPrefixConfig(int port, const std::string& dir) {
+    struct RejectCase {
+        std::string name;
+        std::vector<std::pair<std::string, std::string>> env;
+        std::vector<std::string> args;
+        std::string expectedErr;
+    };
+
+    const std::string portStr = std::to_string(port);
+    const std::vector<RejectCase> rejectCases = {
+        {"cli-empty-host", {}, {"--mqtt-host", "", "--mqtt-port", portStr}, "Invalid MQTT host"},
+        {"cli-space-host", {}, {"--mqtt-host", "bad host", "--mqtt-port", portStr}, "Invalid MQTT host"},
+        {"cli-tab-host", {}, {"--mqtt-host", "bad\thost", "--mqtt-port", portStr}, "Invalid MQTT host"},
+        {"cli-empty-prefix", {}, {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", ""},
+         "Invalid MQTT topic prefix"},
+        {"cli-leading-slash-prefix", {},
+         {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "/leading"},
+         "Invalid MQTT topic prefix"},
+        {"cli-only-slashes-prefix", {},
+         {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "///"},
+         "Invalid MQTT topic prefix"},
+        {"cli-hash-prefix", {},
+         {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "bad#topic"},
+         "Invalid MQTT topic prefix"},
+        {"cli-plus-prefix", {},
+         {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "bad+topic"},
+         "Invalid MQTT topic prefix"},
+        {"cli-space-prefix", {},
+         {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "bad topic"},
+         "Invalid MQTT topic prefix"},
+        {"env-space-host", {{"MQTT_HOST", "bad host"}}, {"--mqtt-port", portStr}, "Invalid MQTT host"},
+        {"env-whitespace-only-host", {{"MQTT_HOST", "   "}}, {"--mqtt-port", portStr}, "Invalid MQTT host"},
+        {"env-leading-slash-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "/leading"}},
+         {"--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+        {"env-only-slash-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "/"}},
+         {"--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+        {"env-hash-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "bad#topic"}},
+         {"--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+        {"env-plus-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "bad+topic"}},
+         {"--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+        {"env-space-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "bad topic"}},
+         {"--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+        {"cli-empty-overrides-valid-env-host",
+         {{"MQTT_HOST", "127.0.0.1"}},
+         {"--mqtt-host", "", "--mqtt-port", portStr},
+         "Invalid MQTT host"},
+        {"cli-empty-overrides-valid-env-prefix",
+         {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", "valid-prefix"}},
+         {"--mqtt-prefix", "", "--mqtt-port", portStr},
+         "Invalid MQTT topic prefix"},
+    };
+
+    for (const RejectCase& tc : rejectCases) {
+        const std::string outPath = dir + "/cfg-" + tc.name + ".out";
+        const std::string errPath = dir + "/cfg-" + tc.name + ".err";
+        const pid_t pid = spawnCustomConfig(tc.env, tc.args, outPath, errPath);
+        if (pid <= 0) {
+            fail("config " + tc.name + ": fork failed");
+            continue;
+        }
+        const Exit result = waitExit(pid, 3000);
+        if (!result.exited || result.code != 1) {
+            fail("config " + tc.name + ": expected exit 1, got exited=" + std::to_string(result.exited) +
+                 " code=" + std::to_string(result.code));
+            dumpFile(outPath);
+            dumpFile(errPath);
+            continue;
+        }
+        if (!fileContains(errPath, tc.expectedErr)) {
+            fail("config " + tc.name + ": stderr missing '" + tc.expectedErr + "'");
+            dumpFile(outPath);
+            dumpFile(errPath);
+        }
+        if (fileContains(outPath, "MQTT broker") || fileContains(outPath, "MQTT connected")) {
+            fail("config " + tc.name + ": proceeded past config validation");
+            dumpFile(outPath);
+            dumpFile(errPath);
+        }
+    }
+
+    // Empty env vars must keep defaults (localhost / amlogic-multistream)
+    // without failing config validation.
+    {
+        const int unusedPort = freePort();
+        const std::string outPath = dir + "/cfg-empty-env-defaults.out";
+        const std::string errPath = dir + "/cfg-empty-env-defaults.err";
+        const pid_t pid = spawnCustomConfig(
+            {{"MQTT_HOST", ""}, {"MQTT_TOPIC_PREFIX", ""}},
+            {"--mqtt-port", std::to_string(unusedPort), "--mqtt-client-id", "cfg-empty-env"},
+            outPath, errPath);
+        if (pid <= 0) {
+            fail("config empty-env-defaults: fork failed");
+        } else {
+            const std::string expectedLine =
+                "MQTT broker localhost:" + std::to_string(unusedPort) + " prefix amlogic-multistream";
+            // Wait until the post-sigmask stderr banner is written so SIGTERM
+            // is guaranteed to hit sigtimedwait instead of default termination.
+            if (!waitUntil(
+                    [&] {
+                        return fileContains(outPath, expectedLine) &&
+                               fileContains(errPath, "does not drive a display");
+                    },
+                    3000)) {
+                fail("config empty-env-defaults: did not use default host and prefix");
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            if (fileContains(errPath, "Invalid MQTT")) {
+                fail("config empty-env-defaults: logged invalid config warning");
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            kill(pid, SIGTERM);
+            const Exit result = waitExit(pid, 3000);
+            if (!result.exited || result.code != 0) {
+                fail("config empty-env-defaults: expected clean SIGTERM exit 0, got exited=" +
+                     std::to_string(result.exited) + " code=" + std::to_string(result.code));
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+        }
+    }
+
+    // Empty MQTT_TOPIC_PREFIX against a live broker subscribes to the default prefix.
+    {
+        const std::string outPath = dir + "/cfg-empty-prefix-live.out";
+        const std::string errPath = dir + "/cfg-empty-prefix-live.err";
+        const pid_t pid = spawnCustomConfig(
+            {{"MQTT_HOST", "127.0.0.1"}, {"MQTT_TOPIC_PREFIX", ""}},
+            {"--mqtt-port", portStr, "--mqtt-client-id", "cfg-empty-prefix-live"},
+            outPath, errPath);
+        if (pid <= 0) {
+            fail("config empty-prefix-live: fork failed");
+        } else {
+            if (!waitUntil([&] { return fileContains(outPath, "subscribed to amlogic-multistream/cmd/#"); },
+                           5000)) {
+                fail("config empty-prefix-live: did not subscribe with default prefix");
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            kill(pid, SIGTERM);
+            const Exit result = waitExit(pid, 3000);
+            if (!result.exited || result.code != 0) {
+                fail("config empty-prefix-live: expected exit 0, got exited=" + std::to_string(result.exited) +
+                     " code=" + std::to_string(result.code));
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+        }
+    }
+
+    // Valid CLI flags override invalid env values, and trailing slashes are stripped.
+    {
+        const std::string outPath = dir + "/cfg-cli-overrides-bad-env.out";
+        const std::string errPath = dir + "/cfg-cli-overrides-bad-env.err";
+        const pid_t pid = spawnCustomConfig(
+            {{"MQTT_HOST", "bad host"}, {"MQTT_TOPIC_PREFIX", "bad#prefix"}},
+            {"--mqtt-host", "127.0.0.1", "--mqtt-port", portStr, "--mqtt-prefix", "valid/sub/",
+             "--mqtt-client-id", "cfg-cli-override"},
+            outPath, errPath);
+        if (pid <= 0) {
+            fail("config cli-overrides-bad-env: fork failed");
+        } else {
+            if (!waitUntil([&] { return fileContains(outPath, "subscribed to valid/sub/cmd/#"); }, 5000)) {
+                fail("config cli-overrides-bad-env: CLI override did not connect and subscribe");
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+            kill(pid, SIGTERM);
+            const Exit result = waitExit(pid, 3000);
+            if (!result.exited || result.code != 0) {
+                fail("config cli-overrides-bad-env: expected exit 0, got exited=" +
+                     std::to_string(result.exited) + " code=" + std::to_string(result.code));
+                dumpFile(outPath);
+                dumpFile(errPath);
+            }
+        }
+    }
+}
+
 // Stage-1 shutdown check (issue #65): a decoder whose open() and readFrame()
 // succeed and whose quiesce() blocks (stand-in for a wedged codec_close) must
 // still publish retained offline status with the stream table intact and exit
@@ -1226,6 +1465,7 @@ int main() {
             return 1;
         }
         testSigtermKeepsStreams(broker, port, dir);
+        testInvalidHostAndPrefixConfig(port, dir);
         testCommandDuringDrain(port, dir);
         testMutatingCommandsIgnoredAfterClosing(port, dir);
         testBrokerGoneStalledLookup(broker, port, dir);

@@ -2133,6 +2133,30 @@ int main() {
             return 1;
         }
 
+        for (const char* badHost : {"", "bad host"}) {
+            const int rc = run({player, "--mqtt-host", badHost}, out, err);
+            const std::string text = readFile(out) + readFile(err);
+            if (rc != 1 || text.find("Invalid MQTT host") == std::string::npos ||
+                text.find("MQTT broker") != std::string::npos) {
+                std::cerr << "--mqtt-host '" << badHost << "' should fail before connect (exit " << rc
+                          << ")\n"
+                          << text;
+                return 1;
+            }
+        }
+
+        for (const char* badPrefix : {"", "/leading", "bad#topic", "bad+topic", "bad topic"}) {
+            const int rc = run({player, "--mqtt-prefix", badPrefix}, out, err);
+            const std::string text = readFile(out) + readFile(err);
+            if (rc != 1 || text.find("Invalid MQTT topic prefix") == std::string::npos ||
+                text.find("MQTT broker") != std::string::npos) {
+                std::cerr << "--mqtt-prefix '" << badPrefix << "' should fail before connect (exit " << rc
+                          << ")\n"
+                          << text;
+                return 1;
+            }
+        }
+
         const int urlViewport =
             run({player, "--url", mp4.string(), "--viewport", "160x120", "--frames", "1"}, out, err);
         if (urlViewport != 2) {

@@ -422,13 +422,13 @@ void MqttController::finishProcess(StreamPlayer& player, Renderer& renderer, int
 }
 
 void MqttController::loadConfig(int argc, char* argv[]) {
-    if (const char* value = std::getenv("MQTT_HOST")) {
+    if (const char* value = std::getenv("MQTT_HOST"); value && *value != '\0') {
         config_.host = value;
     }
     if (const char* value = std::getenv("MQTT_PORT")) {
         config_.port = parsePort(value, config_.port, "MQTT_PORT");
     }
-    if (const char* value = std::getenv("MQTT_TOPIC_PREFIX")) {
+    if (const char* value = std::getenv("MQTT_TOPIC_PREFIX"); value && *value != '\0') {
         config_.prefix = value;
     }
     if (const char* value = std::getenv("MQTT_USERNAME")) {
@@ -493,14 +493,15 @@ void MqttController::loadConfig(int argc, char* argv[]) {
         }
     }
 
+    const std::string rawPrefix = config_.prefix;
     stripTrailingSlashes(config_.prefix);
     if (!validPrefix(config_.prefix)) {
-        std::cerr << "Invalid MQTT topic prefix, using amlogic-multistream\n";
-        config_.prefix = "amlogic-multistream";
+        std::cerr << "Invalid MQTT topic prefix '" << sanitizeForLog(rawPrefix) << "'\n";
+        configError_ = true;
     }
     if (!validHost(config_.host)) {
-        std::cerr << "Invalid MQTT host, using localhost\n";
-        config_.host = "localhost";
+        std::cerr << "Invalid MQTT host '" << sanitizeForLog(config_.host) << "'\n";
+        configError_ = true;
     }
     if (config_.clientId.empty()) {
         config_.clientId = "amlogic-multistream";
