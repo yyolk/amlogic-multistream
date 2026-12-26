@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -1770,6 +1771,123 @@ void testDrmPrimeAndSelfPresentedRendererContract() {
     }
 }
 
+// Nit E1 (#79): an exception thrown on the decode thread must mark the worker
+// failed so tick() retires it, closes/destroys the decoder, and retries instead
+// of leaving session.worker wedged forever.
+struct ThrowStats {
+    std::atomic<int> attempts{0};
+    std::atomic<int> opened{0};
+    std::atomic<int> closed{0};
+    std::atomic<int> quiesced{0};
+    std::atomic<int> destroyed{0};
+};
+
+class ThrowingDecoder : public DecoderBackend {
+public:
+    explicit ThrowingDecoder(std::shared_ptr<ThrowStats> stats) : stats_(std::move(stats)) {
+        y_.assign(16 * 16, 235);
+        u_.assign(8 * 8, 128);
+        v_.assign(8 * 8, 128);
+    }
+
+    ~ThrowingDecoder() override {
+        close();
+        stats_->destroyed.fetch_add(1);
+    }
+
+    bool open(const std::string&) override {
+        attempt_ = stats_->attempts.fetch_add(1);
+        if (attempt_ == 0) {
+            throw std::runtime_error("synthetic open throw");
+        }
+        opened_ = true;
+        stats_->opened.fetch_add(1);
+        return true;
+    }
+
+    void quiesce() override { stats_->quiesced.fetch_add(1); }
+
+    void close() override {
+        if (!opened_) {
+            return;
+        }
+        opened_ = false;
+        stats_->closed.fetch_add(1);
+    }
+
+    bool isHardware() const override { return false; }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_) {
+            return false;
+        }
+        if (attempt_ == 1 && reads_ >= 1) {
+            throw 42;
+        }
+        ++reads_;
+        frame = DecodedFrame{};
+        frame.format = FramePixelFormat::Yuv420p;
+        frame.width = 16;
+        frame.height = 16;
+        frame.data[0] = y_.data();
+        frame.data[1] = u_.data();
+        frame.data[2] = v_.data();
+        frame.linesize[0] = 16;
+        frame.linesize[1] = 8;
+        frame.linesize[2] = 8;
+        return true;
+    }
+
+private:
+    std::shared_ptr<ThrowStats> stats_;
+    int attempt_ = -1;
+    int reads_ = 0;
+    bool opened_ = false;
+    std::vector<uint8_t> y_;
+    std::vector<uint8_t> u_;
+    std::vector<uint8_t> v_;
+};
+
+void testWorkerExceptionMarksFailedAndRetries() {
+    auto stats = std::make_shared<ThrowStats>();
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    StreamPlayer player(
+        streams, renderer,
+        [stats]() -> std::unique_ptr<DecoderBackend> { return std::make_unique<ThrowingDecoder>(stats); },
+        32, 16);
+    CHECK(player.init());
+    CHECK(streams.addStream("thrower", "http://example/thrower.ts"));
+
+    // Attempt 0 throws std::runtime_error in open(). Without a manual restart,
+    // tick() must retire it and retry after backoff into attempt 1.
+    CHECK(until(
+        [&] {
+            player.tick(true);
+            return stats->destroyed.load() >= 1;
+        },
+        2000));
+    CHECK(stats->attempts.load() == 1);
+    CHECK(stats->quiesced.load() >= 1);
+
+    // Attempt 1 opens, delivers 1 frame, then throws a non-std::exception in
+    // readFrame(). tick() must retire it, close it, and retry into attempt 2.
+    CHECK(until(
+        [&] {
+            player.tick(true);
+            return stats->attempts.load() >= 3 && renderer.framesPresented() >= 3;
+        },
+        3500));
+    CHECK(stats->opened.load() >= 2);
+    CHECK(stats->closed.load() >= 1);
+    CHECK(stats->destroyed.load() >= 2);
+    CHECK(renderer.framesPresented() >= 3);
+
+    player.closeAll();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(stats->closed.load() == stats->opened.load());
+}
+
 }  // namespace
 
 int main() {
@@ -2025,6 +2143,7 @@ int main() {
     testLifecycleStopRetiresEveryDecoder();
     testQuiescingStallAndReaper();
     testDrmPrimeAndSelfPresentedRendererContract();
+    testWorkerExceptionMarksFailedAndRetries();
 
     if (g_failed != 0) {
         std::cerr << g_failed << " check(s) failed\n";

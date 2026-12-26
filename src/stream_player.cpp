@@ -317,15 +317,21 @@ void StreamPlayer::startWorker(const StreamInfo& info, Session& session) {
     const std::string id = info.id;
     try {
         worker->thread = std::thread([this, raw, url, id] {
+            bool threw = false;
             try {
                 sessionLoop(raw, id, url);
             } catch (const std::exception& ex) {
+                threw = true;
                 std::cerr << "StreamPlayer: worker failed for " << id << ": " << ex.what() << "\n";
             } catch (...) {
+                threw = true;
                 std::cerr << "StreamPlayer: worker failed for " << id << "\n";
             }
             {
                 std::lock_guard<std::mutex> lock(raw->mu);
+                if (threw && !raw->stop && raw->failed == WorkerFail::None) {
+                    raw->failed = WorkerFail::Read;
+                }
                 raw->done = true;
             }
             raw->cv.notify_all();
