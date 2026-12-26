@@ -59,7 +59,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .cache/appimage-tools
-          key: appimage-tools-${{ runner.os }}-${{ matrix.arch }}-v1
+          key: appimage-tools-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('scripts/build-appimage.sh') }}
 
       # Library list matches .devcontainer/Dockerfile, plus ccache, the
       # ffmpeg CLI (ffmpeg_decoder_tests synthesizes a local fixture), and
