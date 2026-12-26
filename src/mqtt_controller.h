@@ -11,6 +11,7 @@
 
 struct mosquitto;
 struct mosquitto_message;
+class Renderer;
 class StreamPlayer;
 
 // Connects to an MQTT broker and applies command topics to StreamManager.
@@ -59,6 +60,8 @@ private:
         int viewportHeight = 720;
         // Empty means SoftwareRenderer writes no PPM files.
         std::string renderDir;
+        std::string decoder = "software";
+        std::string renderer = "software";
     };
 
     void loadConfig(int argc, char* argv[]);
@@ -79,7 +82,7 @@ private:
     // getaddrinfo or a blocking connect() well past launch-coreelec.sh's 10s
     // SIGTERM poll. DISCONNECT is sent only when the offline publish was
     // queued, and its wait is capped at 500ms.
-    [[noreturn]] void finishProcess(StreamPlayer& player, int exitCode);
+    [[noreturn]] void finishProcess(StreamPlayer& player, Renderer& renderer, int exitCode);
     void shutdown();
 
     static void onConnect(struct mosquitto* mosq, void* obj, int rc);
