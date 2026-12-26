@@ -586,6 +586,107 @@ void testCommandDuringDrain(int port, const std::string& dir) {
     }
 }
 
+// Lifecycle 5 (controller side): mutating commands (add, stop, restart) that
+// arrive after closing_ is set during shutdown drain are ignored, receive a
+// "shutting down" response, and do not alter playing_ or the retained table.
+void testMutatingCommandsIgnoredAfterClosing(int port, const std::string& dir) {
+    const int failuresBefore = g_failures;
+    Player player;
+    if (!launchPlayer(player, port, "closing-cmds", dir, "127.0.0.1", true)) {
+        return;
+    }
+
+    struct RespCtx {
+        std::vector<std::string> payloads;
+    } respCtx;
+    mosquitto* sub = mosquitto_new(nullptr, true, &respCtx);
+    if (sub == nullptr) {
+        fail("closing-cmds: mosquitto_new failed");
+        kill(player.pid, SIGKILL);
+        waitExit(player.pid, 1000);
+        return;
+    }
+    mosquitto_message_callback_set(sub, [](mosquitto*, void* obj, const mosquitto_message* msg) {
+        auto* held = static_cast<RespCtx*>(obj);
+        if (msg != nullptr && msg->payload != nullptr && msg->payloadlen > 0) {
+            held->payloads.emplace_back(static_cast<const char*>(msg->payload),
+                                        static_cast<size_t>(msg->payloadlen));
+        }
+    });
+    const std::string respTopic = player.prefix + "/response";
+    if (mosquitto_connect(sub, "127.0.0.1", port, 30) != MOSQ_ERR_SUCCESS ||
+        mosquitto_subscribe(sub, nullptr, respTopic.c_str(), 1) != MOSQ_ERR_SUCCESS) {
+        fail("closing-cmds: failed to subscribe to response topic");
+        mosquitto_destroy(sub);
+        kill(player.pid, SIGKILL);
+        waitExit(player.pid, 1000);
+        return;
+    }
+    for (int i = 0; i < 5; ++i) {
+        mosquitto_loop(sub, 20, 1);
+    }
+
+    kill(player.pid, SIGTERM);
+    const std::string offlineLine = "MQTT status {\"online\":false";
+    if (!waitUntil([&] { return fileContains(player.out, offlineLine); }, 1500)) {
+        fail("closing-cmds: no offline status after SIGTERM");
+    }
+
+    const std::string base = player.prefix + "/cmd/";
+    const std::pair<std::string, std::string> cmds[] = {
+        {base + "add", "{\"id\":\"late\",\"url\":\"http://example/late.ts\"}"},
+        {base + "stop", "{}"},
+        {base + "restart", "{\"id\":\"cam\"}"},
+    };
+    for (const auto& [topic, payload] : cmds) {
+        if (mosquitto_publish(sub, nullptr, topic.c_str(), static_cast<int>(payload.size()),
+                              payload.data(), 1, false) != MOSQ_ERR_SUCCESS) {
+            fail("closing-cmds: command publish failed for " + topic);
+        }
+    }
+    for (int i = 0; i < 60 && respCtx.payloads.size() < 3; ++i) {
+        if (mosquitto_loop(sub, 50, 1) != MOSQ_ERR_SUCCESS) {
+            break;
+        }
+    }
+    mosquitto_disconnect(sub);
+    mosquitto_destroy(sub);
+
+    const Exit result = waitExit(player.pid, 6000);
+    if (!result.exited || result.code != 0) {
+        fail("closing-cmds: expected exit 0, got exited=" + std::to_string(result.exited) +
+             " code=" + std::to_string(result.code));
+    }
+    for (const char* cmd : {"add", "stop", "restart"}) {
+        if (!fileContains(player.out, std::string("MQTT ") + cmd + " ignored: shutting down")) {
+            fail(std::string("closing-cmds: ") + cmd + " was not logged as ignored");
+        }
+        bool gotResp = false;
+        for (const std::string& p : respCtx.payloads) {
+            if (p.find("\"ok\":false") != std::string::npos &&
+                p.find(std::string("\"command\":\"") + cmd + "\"") != std::string::npos &&
+                p.find("\"message\":\"shutting down\"") != std::string::npos) {
+                gotResp = true;
+                break;
+            }
+        }
+        if (!gotResp) {
+            fail(std::string("closing-cmds: missing shutting down response for ") + cmd);
+        }
+    }
+    const std::string status = readRetained(port, player.prefix + "/status");
+    if (status.find("\"online\":false") == std::string::npos ||
+        status.find("\"playing\":true") == std::string::npos ||
+        status.find("\"id\":\"cam\"") == std::string::npos ||
+        status.find("\"id\":\"late\"") != std::string::npos) {
+        fail("closing-cmds: retained status was mutated after closing_: " + status);
+    }
+    if (g_failures != failuresBefore) {
+        dumpFile(player.out);
+        dumpFile(player.err);
+    }
+}
+
 // AUDIT5 X1 (Gemini G1). No stuck worker, so drain() returns at once. The
 // broker went away first and the reconnect is blocked in getaddrinfo. The
 // exit used to join that thread in mosquitto_loop_stop.
@@ -957,6 +1058,7 @@ int main() {
         }
         testSigtermKeepsStreams(broker, port, dir);
         testCommandDuringDrain(port, dir);
+        testMutatingCommandsIgnoredAfterClosing(port, dir);
         testBrokerGoneStalledLookup(broker, port, dir);
         testBlackholedBroker(broker, port, dir);
         testBrokerDropDuringDrain(broker, port, dir);
