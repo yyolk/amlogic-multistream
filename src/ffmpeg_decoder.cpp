@@ -1204,7 +1204,8 @@ int firstVideoStreamIndex(const AVFormatContext* fmt) {
     for (unsigned i = 0; i < fmt->nb_streams; ++i) {
         const AVStream* st = fmt->streams[i];
         if (st != nullptr && st->codecpar != nullptr &&
-            st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+            (st->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0) {
             return static_cast<int>(i);
         }
     }

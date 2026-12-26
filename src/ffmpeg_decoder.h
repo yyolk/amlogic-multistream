@@ -17,11 +17,11 @@ struct SwsContext;
 // hardware backend has an obvious insertion point that is not this class.
 //
 // An HLS master lists every variant as its own program. open() keeps the
-// first video stream in playlist order and sets AVDISCARD_ALL on the
-// others, not the highest bitrate. Later segments of the discarded
-// variants are not requested. Segments already read inside the probe
-// pre-pass or avformat_find_stream_info() are not rewound. A tile-size
-// bitrate picker is a later change.
+// first non-attached-pic video stream in playlist order and sets
+// AVDISCARD_ALL on the others, not the highest bitrate. Later segments of
+// the discarded variants are not requested. Segments already read inside
+// the probe pre-pass or avformat_find_stream_info() are not rewound. A
+// tile-size bitrate picker is a later change.
 //
 // open() drops any previous stream first. On failure it returns false and
 // leaves the object closed (safe to destroy or open() again).
