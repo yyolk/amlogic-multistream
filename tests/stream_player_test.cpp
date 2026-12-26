@@ -9,11 +9,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -289,8 +291,9 @@ void checkSample(const TickSample& sample, int tickBoundMs, const char* what) {
     }
 }
 
-// Child process: closeAll + exitIfBusy must _exit(0) while open() is still
-// asleep. Returns only if that did not happen.
+// Child process: closeAll + bounded drain must return false while open() is
+// still asleep, letting the finishProcess-style _exit(0) finish without
+// running ~StreamPlayer.
 [[noreturn]] void stuckExitChild() {
     auto gate = std::make_shared<StallGate>();
     gate->blockFor = std::chrono::milliseconds(5000);
@@ -317,8 +320,13 @@ void checkSample(const TickSample& sample, int tickBoundMs, const char* what) {
         _exit(3);
     }
     player.closeAll();
-    player.exitIfBusy(std::chrono::milliseconds(150));
-    _exit(2);
+    if (player.drain(std::chrono::milliseconds(150))) {
+        _exit(2);
+    }
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    _exit(0);
 }
 
 void testUninterruptibleOpen() {
@@ -393,13 +401,8 @@ void testUninterruptibleOpen() {
     CHECK(gate->maxInFlight.load() <= 1);
     CHECK(gate->inFlight.load() <= 1);
     gate->release.store(true);
-    const bool drained = player.drain(std::chrono::milliseconds(2000));
-    CHECK(drained);
-    // exitIfBusy _exit(0)s when a worker is still blocked. Only call it after
-    // the sleep has been released, so a failed drain cannot hide check failures.
-    if (drained) {
-        player.exitIfBusy(std::chrono::milliseconds(200));
-    }
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(player.drain(std::chrono::milliseconds(0)));
 
     const pid_t pid = fork();
     CHECK(pid >= 0);
@@ -1296,8 +1299,8 @@ void testLifecycleStopRetiresEveryDecoder() {
 // abort(), and then wedges inside quiesce() (stand-in for a hung codec_close).
 // The other tile must keep presenting on the tick thread, quiesce() must run
 // on the worker thread (never tick), close() must wait for quiesce(), restart
-// and churn must obey A3/F3 caps, drain() must return false, and exitIfBusy()
-// must _exit within its deadline.
+// and churn must obey A3/F3 caps, and drain() must return false within its
+// deadline so finishProcess-style _exit avoids blocking in ~StreamPlayer.
 struct QuiesceGate {
     std::mutex mu;
     std::condition_variable cv;
@@ -1494,8 +1497,9 @@ void testQuiescingStallAndReaper() {
         }));
     }
 
-    // 3. exitIfBusy() in a forked child with a worker stuck in quiesce() must
-    //    _exit(0) within its deadline rather than blocking in ~StreamPlayer.
+    // 3. Bounded drain() in a forked child with a worker stuck in quiesce()
+    //    must return false within its deadline so _exit(0) finishes without
+    //    blocking in ~StreamPlayer.
     {
         const auto start = std::chrono::steady_clock::now();
         const pid_t pid = fork();
@@ -1519,8 +1523,13 @@ void testQuiescingStallAndReaper() {
             }
             player.closeAll();
             until([&] { return gate->quiesceEntered.load() >= 1; }, 1000);
-            player.exitIfBusy(std::chrono::milliseconds(150), 0);
-            _exit(4);
+            if (player.drain(std::chrono::milliseconds(150))) {
+                _exit(4);
+            }
+            std::cout.flush();
+            std::cerr.flush();
+            std::fflush(nullptr);
+            _exit(0);
         }
         int status = 0;
         CHECK(waitpid(pid, &status, 0) == pid);
@@ -1770,6 +1779,123 @@ void testDrmPrimeAndSelfPresentedRendererContract() {
     }
 }
 
+// Nit E1 (#79): an exception thrown on the decode thread must mark the worker
+// failed so tick() retires it, closes/destroys the decoder, and retries instead
+// of leaving session.worker wedged forever.
+struct ThrowStats {
+    std::atomic<int> attempts{0};
+    std::atomic<int> opened{0};
+    std::atomic<int> closed{0};
+    std::atomic<int> quiesced{0};
+    std::atomic<int> destroyed{0};
+};
+
+class ThrowingDecoder : public DecoderBackend {
+public:
+    explicit ThrowingDecoder(std::shared_ptr<ThrowStats> stats) : stats_(std::move(stats)) {
+        y_.assign(16 * 16, 235);
+        u_.assign(8 * 8, 128);
+        v_.assign(8 * 8, 128);
+    }
+
+    ~ThrowingDecoder() override {
+        close();
+        stats_->destroyed.fetch_add(1);
+    }
+
+    bool open(const std::string&) override {
+        attempt_ = stats_->attempts.fetch_add(1);
+        if (attempt_ == 0) {
+            throw std::runtime_error("synthetic open throw");
+        }
+        opened_ = true;
+        stats_->opened.fetch_add(1);
+        return true;
+    }
+
+    void quiesce() override { stats_->quiesced.fetch_add(1); }
+
+    void close() override {
+        if (!opened_) {
+            return;
+        }
+        opened_ = false;
+        stats_->closed.fetch_add(1);
+    }
+
+    bool isHardware() const override { return false; }
+
+    bool readFrame(DecodedFrame& frame) override {
+        if (!opened_) {
+            return false;
+        }
+        if (attempt_ == 1 && reads_ >= 1) {
+            throw 42;
+        }
+        ++reads_;
+        frame = DecodedFrame{};
+        frame.format = FramePixelFormat::Yuv420p;
+        frame.width = 16;
+        frame.height = 16;
+        frame.data[0] = y_.data();
+        frame.data[1] = u_.data();
+        frame.data[2] = v_.data();
+        frame.linesize[0] = 16;
+        frame.linesize[1] = 8;
+        frame.linesize[2] = 8;
+        return true;
+    }
+
+private:
+    std::shared_ptr<ThrowStats> stats_;
+    int attempt_ = -1;
+    int reads_ = 0;
+    bool opened_ = false;
+    std::vector<uint8_t> y_;
+    std::vector<uint8_t> u_;
+    std::vector<uint8_t> v_;
+};
+
+void testWorkerExceptionMarksFailedAndRetries() {
+    auto stats = std::make_shared<ThrowStats>();
+    StreamManager streams;
+    SoftwareRenderer renderer;
+    StreamPlayer player(
+        streams, renderer,
+        [stats]() -> std::unique_ptr<DecoderBackend> { return std::make_unique<ThrowingDecoder>(stats); },
+        32, 16);
+    CHECK(player.init());
+    CHECK(streams.addStream("thrower", "http://example/thrower.ts"));
+
+    // Attempt 0 throws std::runtime_error in open(). Without a manual restart,
+    // tick() must retire it and retry after backoff into attempt 1.
+    CHECK(until(
+        [&] {
+            player.tick(true);
+            return stats->destroyed.load() >= 1;
+        },
+        2000));
+    CHECK(stats->attempts.load() == 1);
+    CHECK(stats->quiesced.load() >= 1);
+
+    // Attempt 1 opens, delivers 1 frame, then throws a non-std::exception in
+    // readFrame(). tick() must retire it, close it, and retry into attempt 2.
+    CHECK(until(
+        [&] {
+            player.tick(true);
+            return stats->attempts.load() >= 3 && renderer.framesPresented() >= 3;
+        },
+        3500));
+    CHECK(stats->opened.load() >= 2);
+    CHECK(stats->closed.load() >= 1);
+    CHECK(stats->destroyed.load() >= 2);
+    CHECK(renderer.framesPresented() >= 3);
+
+    player.closeAll();
+    CHECK(player.drain(std::chrono::milliseconds(2000)));
+    CHECK(stats->closed.load() == stats->opened.load());
+}
+
 }  // namespace
 
 int main() {
@@ -1937,7 +2063,17 @@ int main() {
         CHECK(harness.streams.addStream("bad", "file:///tmp/x.ts"));
         std::string nul = "http://example/a";
         nul.push_back('\0');
-        CHECK(harness.streams.addStream("nul", nul));
+        CHECK(!harness.streams.addStream("nul", nul));
+        CHECK(!harness.streams.addStream("lf", "http://example/a\nb"));
+        CHECK(StreamPlayer::urlAllowed("http://example/a.ts"));
+        CHECK(StreamPlayer::urlAllowed("https://example/a.ts"));
+        CHECK(!StreamPlayer::urlAllowed("file:///tmp/x.ts"));
+        CHECK(!StreamPlayer::urlAllowed(nul));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\nb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\rb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\tb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\x1f"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\x7f"));
         CHECK(harness.player.tick(true) == 0);
         CHECK(harness.stats->attempts.load() == 0);
         CHECK(harness.renderer.framesPresented() == 0);
@@ -2015,6 +2151,7 @@ int main() {
     testLifecycleStopRetiresEveryDecoder();
     testQuiescingStallAndReaper();
     testDrmPrimeAndSelfPresentedRendererContract();
+    testWorkerExceptionMarksFailedAndRetries();
 
     if (g_failed != 0) {
         std::cerr << g_failed << " check(s) failed\n";

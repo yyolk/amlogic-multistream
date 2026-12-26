@@ -18,6 +18,7 @@ struct StreamInfo {
 enum class AddFailure {
     None,
     Empty,
+    Invalid,
     Conflict,
     Limit,
 };
@@ -27,7 +28,8 @@ enum class AddFailure {
 // restartStream and restartAll only bump restartGeneration.
 class StreamManager {
 public:
-    // Empty id or url is rejected. Repeating the same id and url succeeds.
+    // Empty id or url, or any ASCII control character (< 0x20 or 0x7f) in id
+    // or url, is rejected. Repeating the same id and url succeeds.
     // The same id with a different url is rejected.
     // A new id is rejected once LayoutEngine::kMaxStreams (9) entries are stored.
     // `failure` is optional and receives the reason when the call returns false.

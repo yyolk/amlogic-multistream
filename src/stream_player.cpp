@@ -3,12 +3,10 @@
 #include "layout_engine.h"
 #include "software_renderer.h"
 
-#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <new>
 #include <system_error>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -135,8 +133,10 @@ bool StreamPlayer::init() {
 }
 
 bool StreamPlayer::urlAllowed(const std::string& url) {
-    if (url.find('\0') != std::string::npos) {
-        return false;
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7f) {
+            return false;
+        }
     }
     return url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
 }
@@ -315,15 +315,21 @@ void StreamPlayer::startWorker(const StreamInfo& info, Session& session) {
     const std::string id = info.id;
     try {
         worker->thread = std::thread([this, raw, url, id] {
+            bool threw = false;
             try {
                 sessionLoop(raw, id, url);
             } catch (const std::exception& ex) {
+                threw = true;
                 std::cerr << "StreamPlayer: worker failed for " << id << ": " << ex.what() << "\n";
             } catch (...) {
+                threw = true;
                 std::cerr << "StreamPlayer: worker failed for " << id << "\n";
             }
             {
                 std::lock_guard<std::mutex> lock(raw->mu);
+                if (threw && !raw->stop && raw->failed == WorkerFail::None) {
+                    raw->failed = WorkerFail::Read;
+                }
                 raw->done = true;
             }
             raw->cv.notify_all();
@@ -364,16 +370,6 @@ bool StreamPlayer::drain(std::chrono::milliseconds deadline) {
         }
         worker.cv.wait_until(lock, deadlineAt, [&] { return worker.done; });
     }
-}
-
-void StreamPlayer::exitIfBusy(std::chrono::milliseconds deadline, int exitCode) {
-    if (drain(deadline)) {
-        return;
-    }
-    std::cout.flush();
-    std::cerr.flush();
-    std::fflush(nullptr);
-    _exit(exitCode);
 }
 
 void StreamPlayer::dropMissing(const std::vector<StreamInfo>& streams) {

@@ -28,10 +28,12 @@
 // joins a worker only after its loop has returned. It never joins an
 // in-flight open or read. FFmpeg's getaddrinfo ignores AVIOInterruptCB, so
 // abort() does not unblock a stuck lookup; that worker stays on the reaper
-// until the libc call returns. Process exit publishes offline status first,
-// waits kExitJoinDeadline, then flushes and _exit if a worker is still
-// inside that call. The status is 0 for a signal and 1 for authentication
-// give-up or a failed sigtimedwait. The destructor does not join that worker.
+// until the libc call returns. On process exit, MqttController::finishProcess()
+// calls closeAll(), publishes offline status, waits up to kExitJoinDeadline
+// in drain(), shuts down the renderer, optionally waits for DISCONNECT, then
+// flushes stdio and unconditionally _exits (0 for a signal, 1 for
+// authentication give-up or a failed sigtimedwait), so ~StreamPlayer does not
+// run or join a stuck worker there.
 //
 // Only http:// and https:// URLs are opened. A local file URL never reaches
 // the factory, and a backend whose outputFormat() is rejected by
@@ -82,20 +84,18 @@ public:
     void closeAll();
 
     // Join workers already on the reaper. Wait up to deadline for any whose
-    // loop has not returned. False means one is still inside open or read.
-    // Sessions still in the map are left alone; call closeAll() first.
+    // loop has not returned. False means one is still inside open, read, or
+    // quiesce. Sessions still in the map are left alone; call closeAll() first.
     bool drain(std::chrono::milliseconds deadline);
-
-    // drain(). If a worker is still blocked, flush stdio and _exit(exitCode).
-    // Call this on process exit after the offline status has been published.
-    // exitCode is 0 for a signal and 1 for authentication give-up or a failed
-    // sigtimedwait. The default keeps existing signal-shaped callers at 0.
-    void exitIfBusy(std::chrono::milliseconds deadline, int exitCode = 0);
 
     // Shorter than scripts/launch-coreelec.sh's 10s SIGTERM poll. A glibc
     // resolver stall is about 10s per nameserver, so waiting that poll out
     // is what turns into SIGKILL.
     static constexpr std::chrono::milliseconds kExitJoinDeadline{2000};
+
+    // Only http:// and https:// URLs without ASCII control characters
+    // (< 0x20 or 0x7f) are allowed.
+    static bool urlAllowed(const std::string& url);
 
     bool ready() const { return ready_; }
 
@@ -177,7 +177,6 @@ private:
         std::unique_ptr<Worker> worker;
     };
 
-    static bool urlAllowed(const std::string& url);
     static bool takeOwned(DecodedFrame&& src, OwnedFrame& dst);
     void requestStop(Worker& worker);
     void retireWorker(Session& session);
