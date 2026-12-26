@@ -91,6 +91,17 @@ void stripTrailingSlashes(std::string& prefix) {
     }
 }
 
+std::string sanitizeForLog(const std::string& value) {
+    std::string out = value;
+    for (char& c : out) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f) {
+            c = '?';
+        }
+    }
+    return out;
+}
+
 // Pause between present ticks while waiting for SIGINT, SIGTERM, or SIGHUP.
 // Decode runs on each stream's thread, so this wait is not stuck behind a
 // socket read.
@@ -578,7 +589,7 @@ void MqttController::handleMessage(const std::string& topic, const std::string& 
     if (closing_) {
         publishRaw(config_.prefix + "/response", buildResponseJson(false, command, "", "shutting down"),
                    false);
-        std::cout << "MQTT " << command << " ignored: shutting down\n";
+        std::cout << "MQTT " << sanitizeForLog(command) << " ignored: shutting down\n";
         return;
     }
     bool playing = playing_.load();
@@ -589,8 +600,8 @@ void MqttController::handleMessage(const std::string& topic, const std::string& 
     if (outcome.publishStatus) {
         publishStatus();
     }
-    std::cout << "MQTT " << outcome.command << " ok=" << (outcome.ok ? "true" : "false") << " id="
-              << outcome.id << " " << outcome.message << "\n";
+    std::cout << "MQTT " << sanitizeForLog(outcome.command) << " ok=" << (outcome.ok ? "true" : "false")
+              << " id=" << sanitizeForLog(outcome.id) << " " << outcome.message << "\n";
 }
 
 void MqttController::publishStatus() {

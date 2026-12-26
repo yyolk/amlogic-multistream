@@ -27,8 +27,10 @@ std::string resolveCommandName(const TopicCommand& topic, const JsonObject& payl
 
 // Apply one command to in-memory stream state. `playing` is the player-loop flag.
 // While it is true, StreamPlayer opens a software decoder per visible stream.
-// `add` stores only http:// and https:// URLs, and rejects a NUL in the URL,
-// so a non-network URL never enters the table a decoder would open.
+// `add` stores only http:// and https:// URLs, and rejects ASCII control
+// characters (< 0x20 or 0x7f, including NUL and CR/LF) in id and url, so a
+// non-network URL never enters the table a decoder would open and log lines
+// cannot be forged.
 // A new id past LayoutEngine::kMaxStreams (9) fails with "stream limit reached"
 // and does not publish status. Repeating an id already in the table is unchanged.
 // `layout` stores "auto" or a token LayoutEngine::parseLayout accepts.

@@ -97,6 +97,10 @@ public:
     // is what turns into SIGKILL.
     static constexpr std::chrono::milliseconds kExitJoinDeadline{2000};
 
+    // Only http:// and https:// URLs without ASCII control characters
+    // (< 0x20 or 0x7f) are allowed.
+    static bool urlAllowed(const std::string& url);
+
     bool ready() const { return ready_; }
 
 private:
@@ -177,7 +181,6 @@ private:
         std::unique_ptr<Worker> worker;
     };
 
-    static bool urlAllowed(const std::string& url);
     static bool takeOwned(DecodedFrame&& src, OwnedFrame& dst);
     void requestStop(Worker& worker);
     void retireWorker(Session& session);

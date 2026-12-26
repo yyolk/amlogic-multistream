@@ -263,7 +263,39 @@ int main() {
         streams, playing, "add",
         mustParse("{\"id\":\"badnul\",\"url\":\"http://example/a\\u0000.m3u8\"}"));
     CHECK(!nulUrl.ok);
+    CHECK(!nulUrl.publishStatus);
     CHECK(nulUrl.message == "url must be http:// or https://");
+
+    // Control characters (< 0x20 or 0x7f) in url or id must be rejected so
+    // stdout status lines cannot be forged.
+    const char* badControlUrls[] = {
+        R"({"id":"badlf","url":"http://127.0.0.1/a\nMQTT status {\"online\":true}"})",
+        R"({"id":"badcr","url":"http://127.0.0.1/a\rMQTT status {\"online\":true}"})",
+        R"({"id":"badtab","url":"http://example/a\tb.m3u8"})",
+        R"({"id":"badctrl","url":"http://example/a\u001fb.m3u8"})",
+        R"({"id":"baddel","url":"http://example/a\u007fb.m3u8"})",
+    };
+    for (const char* payload : badControlUrls) {
+        auto denied = executeCommand(streams, playing, "add", mustParse(payload));
+        CHECK(!denied.ok);
+        CHECK(!denied.publishStatus);
+        CHECK(denied.message == "url must be http:// or https://");
+    }
+    const char* badControlIds[] = {
+        R"({"id":"cam\nMQTT status {\"online\":true}","url":"http://example/a.m3u8"})",
+        R"({"id":"cam\r1","url":"http://example/a.m3u8"})",
+        R"({"id":"cam\t1","url":"http://example/a.m3u8"})",
+        R"({"id":"cam\u00001","url":"http://example/a.m3u8"})",
+        R"({"id":"cam\u001f1","url":"http://example/a.m3u8"})",
+        R"({"id":"cam\u007f1","url":"http://example/a.m3u8"})",
+    };
+    for (const char* payload : badControlIds) {
+        auto denied = executeCommand(streams, playing, "add", mustParse(payload));
+        CHECK(!denied.ok);
+        CHECK(!denied.publishStatus);
+        CHECK(denied.id.empty());
+        CHECK(denied.message == "id must not contain control characters");
+    }
     CHECK(streams.list().size() == beforeReject);
 
     auto https = executeCommand(

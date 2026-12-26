@@ -32,6 +32,15 @@ bool layoutAccepted(const std::string& layout) {
     return LayoutEngine::parseLayout(layout, rows, cols);
 }
 
+bool hasControlChar(const std::string& value) {
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool rejectAdd(AddFailure* failure, AddFailure why) {
     if (failure != nullptr) {
         *failure = why;
@@ -48,6 +57,10 @@ bool StreamManager::addStream(const std::string& id, const std::string& url, Add
     if (id.empty() || url.empty()) {
         std::cerr << "Rejecting stream with empty id or url\n";
         return rejectAdd(failure, AddFailure::Empty);
+    }
+    if (hasControlChar(id) || hasControlChar(url)) {
+        std::cerr << "Rejecting stream with control characters in id or url\n";
+        return rejectAdd(failure, AddFailure::Invalid);
     }
 
     std::lock_guard<std::mutex> lock(mu_);

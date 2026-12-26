@@ -135,8 +135,10 @@ bool StreamPlayer::init() {
 }
 
 bool StreamPlayer::urlAllowed(const std::string& url) {
-    if (url.find('\0') != std::string::npos) {
-        return false;
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7f) {
+            return false;
+        }
     }
     return url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
 }

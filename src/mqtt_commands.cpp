@@ -22,10 +22,21 @@ CommandOutcome fail(std::string command, std::string id, std::string message) {
     return out;
 }
 
+bool hasControlChar(const std::string& value) {
+    for (unsigned char c : value) {
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // MQTT add stores the URL for a later decoder. Accept only http and https,
-// and reject a NUL so a prefix check cannot disagree with a C string.
+// and reject ASCII control characters (< 0x20 or 0x7f, including NUL and
+// CR/LF) so a prefix check cannot disagree with a C string and stdout logs
+// cannot be forged.
 bool mqttUrlAllowed(const std::string& url) {
-    if (url.find('\0') != std::string::npos) {
+    if (hasControlChar(url)) {
         return false;
     }
     return url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
@@ -101,7 +112,10 @@ CommandOutcome executeCommand(StreamManager& streams, bool& playing, const std::
         const std::string id = payload.getString("id");
         const std::string url = payload.getString("url");
         if (id.empty() || url.empty()) {
-            return fail(command, id, "id and url are required");
+            return fail(command, hasControlChar(id) ? "" : id, "id and url are required");
+        }
+        if (hasControlChar(id)) {
+            return fail(command, "", "id must not contain control characters");
         }
         if (!mqttUrlAllowed(url)) {
             return fail(command, id, "url must be http:// or https://");
@@ -111,6 +125,9 @@ CommandOutcome executeCommand(StreamManager& streams, bool& playing, const std::
         if (!streams.addStream(id, url, &why)) {
             if (why == AddFailure::Limit) {
                 return fail(command, id, "stream limit reached");
+            }
+            if (why == AddFailure::Invalid) {
+                return fail(command, "", "id and url must not contain control characters");
             }
             return fail(command, id, "stream already exists");
         }

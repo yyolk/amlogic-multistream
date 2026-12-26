@@ -28,6 +28,19 @@ int main() {
 
     CHECK(!streams.addStream("", "http://example/a.m3u8"));
     CHECK(!streams.addStream("cam1", ""));
+    for (char ctrl : {'\0', '\n', '\r', '\t', '\x1f', '\x7f'}) {
+        std::string badId = "cam";
+        badId.push_back(ctrl);
+        AddFailure why = AddFailure::None;
+        CHECK(!streams.addStream(badId, "http://example/a.m3u8", &why));
+        CHECK(why == AddFailure::Invalid);
+
+        std::string badUrl = "http://example/a";
+        badUrl.push_back(ctrl);
+        why = AddFailure::None;
+        CHECK(!streams.addStream("cam1", badUrl, &why));
+        CHECK(why == AddFailure::Invalid);
+    }
     CHECK(streams.list().empty());
 
     CHECK(streams.addStream("cam1", "http://example/a.m3u8"));

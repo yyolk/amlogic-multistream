@@ -1937,7 +1937,17 @@ int main() {
         CHECK(harness.streams.addStream("bad", "file:///tmp/x.ts"));
         std::string nul = "http://example/a";
         nul.push_back('\0');
-        CHECK(harness.streams.addStream("nul", nul));
+        CHECK(!harness.streams.addStream("nul", nul));
+        CHECK(!harness.streams.addStream("lf", "http://example/a\nb"));
+        CHECK(StreamPlayer::urlAllowed("http://example/a.ts"));
+        CHECK(StreamPlayer::urlAllowed("https://example/a.ts"));
+        CHECK(!StreamPlayer::urlAllowed("file:///tmp/x.ts"));
+        CHECK(!StreamPlayer::urlAllowed(nul));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\nb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\rb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\tb"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\x1f"));
+        CHECK(!StreamPlayer::urlAllowed("http://example/a\x7f"));
         CHECK(harness.player.tick(true) == 0);
         CHECK(harness.stats->attempts.load() == 0);
         CHECK(harness.renderer.framesPresented() == 0);
