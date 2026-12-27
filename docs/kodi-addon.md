@@ -9,7 +9,7 @@ Running it **requires GS-King X / CoreELEC**. CI checks the add-on on a host onl
 > [!IMPORTANT]
 > **This add-on does not bundle, download, or update the player AppImage or binary.** Some fuller RetroArch add-ons for CoreELEC download or ship an AppImage; this one does not. It is only a thin `systemd-run` launcher for `scripts/launch-coreelec.sh`. You must install the player at `PLAYER_BIN` yourself. Tracking issue: [#14](https://github.com/yyolk/amlogic-multistream/issues/14).
 
-The add-on runs whatever is at `PLAYER_BIN`, which defaults to `/storage/amlogic-multistream`. Put the device AppImage for the box's CoreELEC line there (see "Device AppImages" in the README):
+The add-on runs whatever is at `PLAYER_BIN`, which defaults to `/storage/amlogic-multistream`. Put the device AppImage for the box's CoreELEC line there (see [Device AppImages](appimage.md#device-appimages-gs-king-x-on-coreelec)):
 
 | CoreELEC on the box | `/etc/os-release` | Device AppImage |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ They come from the `amlogic-multistream-appimage-coreelec21-ng-armv7hf` and `aml
 
 3. The launch script stops Kodi, runs the player, waits for it to exit, and starts Kodi again.
 
-Launch is one remote click. This build's MQTT mode is software-only and does not open DRM/KMS, so the player does not put a picture on screen. Stop the unit (`systemctl stop amlogic-multistream-launch`) to get Kodi back. What the HDMI port shows after Kodi stops has not been checked on a GS-King X.
+Launch is one remote click. The default MQTT path is software and does not open DRM/KMS, so the player does not put a picture on screen. The optional Amlogic path (`AmlogicAmcodecDecoder` and `AmvideoRenderer`) is off unless the player is built with `-DAMLOGIC_AMCODEC=ON`; the default build and the device AppImages keep `AMLOGIC_AMCODEC=OFF`, and that path has not been verified on a device. Stop the unit (`systemctl stop amlogic-multistream-launch`) to get Kodi back. What the HDMI port shows after Kodi stops has not been checked on a GS-King X.
 
 The add-on uses `systemd-run` rather than starting the script directly. A process started by Kodi belongs to `kodi.service`, so the script's own `systemctl stop kodi` would kill it and Kodi would never be started again. The transient unit has its own cgroup and keeps running after Kodi stops. `KillMode=mixed` makes `systemctl stop amlogic-multistream-launch` send SIGTERM to the script only. The script's trap then stops the player and starts Kodi. The script runs through `/bin/sh` because a zip install does not keep the executable bit.
 
