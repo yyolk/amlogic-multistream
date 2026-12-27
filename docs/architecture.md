@@ -16,7 +16,7 @@ Grid layout selection is implemented and unit-tested. MQTT command control keeps
 
 `AmlogicAmcodecDecoder` reports `isHardware()` true and `outputFormat()` `SelfPresented`. Stage-1 supports one hardware stream, and H.264 or HEVC. `AmvideoRenderer` accepts `SelfPresented` frames and positions the video plane through `/sys/class/video/axis`. It does not open `/dev/dri`. `StreamPlayer` closes a decoder whose `outputFormat()` the current renderer does not accept: `SoftwareRenderer` accepts YUV420P, and `AmvideoRenderer` accepts `SelfPresented`.
 
-`--url` accepts `--decoder software|amlogic` and `--renderer software|drm|amvideo`. MQTT accepts `--decoder software|amlogic` and `--renderer software|amvideo` when `AMLOGIC_AMCODEC` is on. `--renderer drm` is only valid with `--url`. Without `AMLOGIC_AMCODEC`, `--decoder amlogic` and `--renderer amvideo` fail closed.
+`--url` accepts `--decoder software|amlogic` and `--renderer software|drm|amvideo`. MQTT accepts `--decoder software|amlogic` and `--renderer software|amvideo`. `--decoder amlogic` and `--renderer amvideo` need `-DAMLOGIC_AMCODEC=ON` on both paths. `--renderer drm` is only valid with `--url`. Without `AMLOGIC_AMCODEC`, `--decoder amlogic` and `--renderer amvideo` fail closed.
 
 ## Layouts
 

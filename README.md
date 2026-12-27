@@ -12,7 +12,7 @@ The minimum product floor is at least **2×2 (4 concurrent hardware-accelerated 
 
 Grid layout selection is implemented and unit-tested. Without `--url`, the process connects to an MQTT broker, keeps an in-memory stream table, and while `start` / `play` is set decodes each visible `http://` or `https://` stream. The default decoder is `FfmpegDecoder` on the CPU (`isHardware()` false). The default presenter is `SoftwareRenderer`: it letterboxes frames into layout cells and does not open `/dev/dri`.
 
-A stage-1 Amlogic path exists behind CMake option `AMLOGIC_AMCODEC` (default OFF): `AmlogicAmcodecDecoder` and `AmvideoRenderer`. `--url` accepts `--decoder software|amlogic` and `--renderer software|drm|amvideo`. MQTT accepts `--decoder software|amlogic` and `--renderer software|amvideo` when that option is on. `DrmRenderer` stays behind `AMLOGIC_DRM_KMS` (default OFF). Device AppImages and the default build keep both options off. The Amlogic path **requires GS-King X / CoreELEC** and has not been verified on a device. Software mode does not drive HDMI, so a CoreELEC launch currently stops Kodi and shows no player picture until a display backend exists. Decode, layout, and render detail is in [docs/architecture.md](docs/architecture.md).
+A stage-1 Amlogic path exists behind CMake option `AMLOGIC_AMCODEC` (default OFF): `AmlogicAmcodecDecoder` and `AmvideoRenderer`. `--url` accepts `--decoder software|amlogic` and `--renderer software|drm|amvideo`. MQTT accepts `--decoder software|amlogic` and `--renderer software|amvideo`. `--decoder amlogic` and `--renderer amvideo` need `-DAMLOGIC_AMCODEC=ON` on both paths. `DrmRenderer` stays behind `AMLOGIC_DRM_KMS` (default OFF). Device AppImages and the default build keep both options off. The Amlogic path **requires GS-King X / CoreELEC** and has not been verified on a device. Software mode does not drive HDMI, so a CoreELEC launch currently stops Kodi and shows no player picture until a display backend exists. Decode, layout, and render detail is in [docs/architecture.md](docs/architecture.md).
 
 ## Build and try
 
@@ -28,7 +28,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`--url` demuxes and software-decodes one input, presents each frame with `SoftwareRenderer`, and exits. It does not start MQTT and does not open `/dev/dri`. The fixture command below needs the `ffmpeg` CLI. A generated local playlist:
+`--url` demuxes and, by default, software-decodes one input, presents each frame with `SoftwareRenderer`, and exits. It does not start MQTT and does not open `/dev/dri`. The fixture command below needs the `ffmpeg` CLI. A generated local playlist:
 
 ```bash
 mkdir -p /tmp/hls-poc
