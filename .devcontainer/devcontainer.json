@@ -9,8 +9,6 @@
     "CXX": "g++",
     "AMS_REQUIRE_DECODER_TESTS": "1"
   },
-  // Leaves build/ configured so `ctest --test-dir build --output-on-failure` works.
-  "postCreateCommand": "bash scripts/run-tests.sh",
   "customizations": {
     "vscode": {
       "extensions": [

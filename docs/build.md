@@ -55,8 +55,13 @@ ctest --test-dir build --output-on-failure
 `.devcontainer/` is an Ubuntu container with g++, CMake, pkg-config, the FFmpeg development libraries, the `ffmpeg` CLI, libmosquitto, libdrm, `mosquitto`, `busybox-static`, and `squashfs-tools`. A codespace is the host smoke environment (usually x86_64). `AMS_REQUIRE_DECODER_TESTS=1` is set in the container environment.
 
 1. On GitHub, choose **Code → Codespaces → Create codespace** on `main` or on a pull request.
-2. After the container is created, `postCreateCommand` runs `scripts/run-tests.sh`. The creation log includes the CTest result, and `build/` is ready.
-3. Run the tests again with:
+2. After the container is created, run the tests yourself:
+
+```bash
+./scripts/run-tests.sh
+```
+
+That script configures `build/`, builds, and runs CTest. Run CTest again with:
 
 ```bash
 ctest --test-dir build --output-on-failure
