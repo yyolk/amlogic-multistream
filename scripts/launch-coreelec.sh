@@ -42,14 +42,13 @@ abs_path() {
 }
 
 # Lexical absolute-path cleanup. Does not touch the filesystem, so a
-# not-yet-created extract directory still normalizes.
-normalize_abs() {
-    local old_ifs out seg
-    old_ifs=$IFS
+# not-yet-created extract directory still normalizes. Runs in a subshell so
+# set -f and IFS=/ cannot leak into the caller.
+normalize_abs() (
+    set -f
     IFS=/
     # shellcheck disable=SC2086
     set -- $1
-    IFS=$old_ifs
     out=
     for seg in "$@"; do
         case "$seg" in
@@ -68,7 +67,7 @@ normalize_abs() {
     else
         printf '%s\n' "$out"
     fi
-}
+)
 
 # True when this directory must not be used as an AppImage extract root.
 dangerous_extract_root() {

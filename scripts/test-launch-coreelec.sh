@@ -252,6 +252,7 @@ start_shell() {
   local cmd=$1
   local out=$2
   local err=$3
+  local script=${4:-$LAUNCH}
   # cmd is "bash" or "busybox sh". The script path is the final argument.
   # shellcheck disable=SC2086
   env \
@@ -268,7 +269,7 @@ start_shell() {
     MQTT_HOST="${MQTT_HOST:-}" \
     MQTT_PORT="${MQTT_PORT:-}" \
     PATH="$WORK:$ORIG_PATH" \
-    "$WORK/launcher" $cmd "$LAUNCH" >"$out" 2>"$err" &
+    "$WORK/launcher" $cmd "$script" >"$out" 2>"$err" &
   STARTED_PID=$!
 }
 
@@ -1041,11 +1042,214 @@ EOF
   BROKER_PID=
 }
 
+# normalize_abs splits on / with set -- $1. Glob metacharacters (*, ?, [...])
+# in PLAYER_EXTRACT_DIR, PLAYER_BIN, $0, or pwd must stay literal and must not
+# leak set -f or IFS into the caller (tested across bash, dash, and busybox).
+run_glob_paths() {
+  local name=$1
+  local shell_cmd=$2
+  local case_dir
+  case_dir=$(mktemp -d "$WORK/glob.XXXXXX")
+
+  local decoy_cwd="$case_dir/cwd"
+  mkdir -p "$decoy_cwd"
+  : >"$decoy_cwd/extract-1xa"
+  : >"$decoy_cwd/extract-2ya"
+  : >"$decoy_cwd/bin-1xa"
+  : >"$decoy_cwd/bin-2ya"
+
+  local single_decoy_cwd="$case_dir/cwd-single"
+  mkdir -p "$single_decoy_cwd"
+  : >"$single_decoy_cwd/script-1xa"
+
+  expect_glob_launch() {
+    local sublabel=$1
+    local cwd=$2
+    local script=$3
+    local pbin=$4
+    local pextract=$5
+    local expect_apprun=$6
+    local sub_dir
+    sub_dir=$(mktemp -d "$case_dir/run.XXXXXX")
+    local log="$sub_dir/systemctl.log"
+    local ready="$sub_dir/ready"
+    local sigfile="$sub_dir/signal"
+    local out="$sub_dir/out"
+    local err="$sub_dir/err"
+    : >"$log"
+    SYSTEMCTL_LOG=$log
+    SYSTEMCTL_STATE=
+    SYSTEMCTL_BLOCK_STOP=0
+    READY_FILE=$ready
+    SIGNAL_FILE=$sigfile
+    STUB_PAYLOAD=$WORK/payload
+    STUB_TREE=
+    TREE_DIR=
+    PLAYER_BIN=$pbin
+    PLAYER_EXTRACT_DIR=$pextract
+    MQTT_HOST=
+    MQTT_PORT=
+    pushd "$cwd" >/dev/null
+    start_shell "$shell_cmd" "$out" "$err" "$script"
+    local pid=$STARTED_PID
+    popd >/dev/null
+
+    if ! wait_file "$ready"; then
+      fail "$name glob $sublabel: player did not become ready"
+      cat "$err" >&2 || true
+      kill -s TERM "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 1
+    fi
+    local ok=1
+    if [[ ! -x "$expect_apprun" ]]; then
+      fail "$name glob $sublabel: expected AppRun at $expect_apprun"
+      ok=0
+    fi
+    kill -s TERM "$pid" 2>/dev/null || true
+    local i=0
+    while kill -0 "$pid" 2>/dev/null && [[ $i -lt 100 ]]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    local status=0
+    if kill -0 "$pid" 2>/dev/null; then
+      fail "$name glob $sublabel: shell still running after TERM"
+      kill -s KILL -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 1
+    fi
+    wait "$pid" || status=$?
+    if [[ "$status" -ne 0 ]]; then
+      fail "$name glob $sublabel: expected exit 0, got $status"
+      ok=0
+    fi
+    local starts
+    starts=$(count_starts "$log")
+    if [[ "$starts" != "1" ]]; then
+      fail "$name glob $sublabel: expected one 'start kodi', got ${starts:-0}"
+      ok=0
+    fi
+    [[ "$ok" -eq 1 ]] || return 1
+    pass "$name glob $sublabel"
+    return 0
+  }
+
+  expect_glob_refuse() {
+    local sublabel=$1
+    local cwd=$2
+    local script=$3
+    local pbin=$4
+    local pextract=$5
+    local expect_literal=$6
+    local sub_dir
+    sub_dir=$(mktemp -d "$case_dir/refuse.XXXXXX")
+    local log="$sub_dir/systemctl.log"
+    local out="$sub_dir/out"
+    local err="$sub_dir/err"
+    : >"$log"
+    SYSTEMCTL_LOG=$log
+    SYSTEMCTL_STATE=
+    SYSTEMCTL_BLOCK_STOP=0
+    READY_FILE=
+    SIGNAL_FILE=
+    STUB_PAYLOAD=
+    STUB_TREE=
+    TREE_DIR=
+    PLAYER_BIN=$pbin
+    PLAYER_EXTRACT_DIR=$pextract
+    MQTT_HOST=
+    MQTT_PORT=
+    pushd "$cwd" >/dev/null
+    start_shell "$shell_cmd" "$out" "$err" "$script"
+    local pid=$STARTED_PID
+    popd >/dev/null
+
+    local i=0
+    while kill -0 "$pid" 2>/dev/null && [[ $i -lt 50 ]]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      fail "$name glob $sublabel: shell still running"
+      kill -s KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 1
+    fi
+    local status=0
+    wait "$pid" || status=$?
+    if [[ "$status" -eq 0 ]]; then
+      fail "$name glob $sublabel: expected non-zero exit"
+      cat "$err" >&2 || true
+      return 1
+    fi
+    if ! grep -F -q "refusing unsafe extract directory: $expect_literal" "$err"; then
+      fail "$name glob $sublabel: expected literal refusal for $expect_literal"
+      cat "$err" >&2 || true
+      return 1
+    fi
+    if grep -q 'stop kodi' "$log"; then
+      fail "$name glob $sublabel: stopped Kodi"
+      return 1
+    fi
+    pass "$name glob $sublabel"
+    return 0
+  }
+
+  # 1. PLAYER_EXTRACT_DIR with *, ?, [a] must stay literal, not expand against cwd.
+  local glob_extract="$case_dir/extract-*?[a]"
+  if expect_glob_launch "extract-dir" "$decoy_cwd" "$LAUNCH" \
+    "$WORK/runtime" "$glob_extract" "$glob_extract/squashfs-root/AppRun"; then
+    if [[ -e "$case_dir/extract-1xa" || -e "$case_dir/extract-2ya" ]]; then
+      fail "$name glob extract-dir: glob expanded into decoy path"
+    fi
+  fi
+
+  # 2. PLAYER_BIN with *, ?, [a]: launch with sibling decoy extract succeeds,
+  #    and literal ancestor extract is refused without glob expansion.
+  local glob_bin_dir="$case_dir/bin-*?[a]"
+  mkdir -p "$glob_bin_dir" "$case_dir/bin-1xa"
+  cp "$WORK/runtime" "$glob_bin_dir/runtime"
+  expect_glob_launch "player-bin" "$decoy_cwd" "$LAUNCH" \
+    "$glob_bin_dir/runtime" "$case_dir/bin-1xa" "$case_dir/bin-1xa/squashfs-root/AppRun" || true
+  expect_glob_refuse "player-bin ancestor" "$decoy_cwd" "$LAUNCH" \
+    "$glob_bin_dir/runtime" "$glob_bin_dir/sub/.." "$glob_bin_dir" || true
+
+  # 3. $0 with *, ?, [a]: literal ancestor is refused, while a decoy dir that
+  #    would only match after glob expansion is allowed.
+  local glob_script_dir="$case_dir/script-*?[a]"
+  mkdir -p "$glob_script_dir" "$case_dir/script-1xa"
+  cp "$LAUNCH" "$glob_script_dir/launch-coreelec.sh"
+  chmod +x "$glob_script_dir/launch-coreelec.sh"
+  expect_glob_refuse "script-path ancestor" "$single_decoy_cwd" \
+    "$glob_script_dir/launch-coreelec.sh" "$WORK/runtime" \
+    "$glob_script_dir" "$glob_script_dir" || true
+  expect_glob_launch "script-path decoy-extract" "$single_decoy_cwd" \
+    "$glob_script_dir/launch-coreelec.sh" "$WORK/runtime" \
+    "$case_dir/script-1xa" "$case_dir/script-1xa/squashfs-root/AppRun" || true
+
+  # 4. pwd with *, ?, [a] and relative $0, PLAYER_BIN, PLAYER_EXTRACT_DIR.
+  local glob_pwd_dir="$case_dir/pwd-*?[a]"
+  mkdir -p "$glob_pwd_dir"
+  cp "$LAUNCH" "$glob_pwd_dir/launch-coreelec.sh"
+  chmod +x "$glob_pwd_dir/launch-coreelec.sh"
+  cp "$WORK/runtime" "$glob_pwd_dir/runtime"
+  : >"$glob_pwd_dir/pwd-1xa"
+  : >"$glob_pwd_dir/pwd-2ya"
+  : >"$glob_pwd_dir/out-1xa"
+  : >"$glob_pwd_dir/out-2ya"
+  expect_glob_launch "pwd relative" "$glob_pwd_dir" "./launch-coreelec.sh" \
+    "./runtime" "./out-*?[a]" "$glob_pwd_dir/out-*?[a]/squashfs-root/AppRun" || true
+  expect_glob_refuse "pwd relative dot" "$glob_pwd_dir" "./launch-coreelec.sh" \
+    "./runtime" "." "$glob_pwd_dir" || true
+}
+
 if [[ "$ONLY_APPIMAGE" -eq 0 ]]; then
   run_synthetic
   for i in "${!SHELL_NAMES[@]}"; do
     run_double_signal "${SHELL_NAMES[$i]}" "${SHELL_CMDS[$i]}"
     run_signal_tree "${SHELL_NAMES[$i]}" "${SHELL_CMDS[$i]}"
+    run_glob_paths "${SHELL_NAMES[$i]}" "${SHELL_CMDS[$i]}"
   done
   # Extract guards are shell-independent aside from the trap syntax. Dash
   # when present, otherwise bash.

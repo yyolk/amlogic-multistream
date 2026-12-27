@@ -28,9 +28,15 @@ DIST_DIR="${DIST_DIR:-$ROOT/dist}"
 APPDIR="${APPDIR:-$DIST_DIR/AppDir}"
 TOOLS_DIR="${APPIMAGE_TOOLS_DIR:-$ROOT/.cache/appimage-tools}"
 
-LINUXDEPLOY_URL_BASE="${LINUXDEPLOY_URL_BASE:-https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous}"
-PLUGIN_URL_BASE="${PLUGIN_URL_BASE:-https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous}"
-APPIMAGETOOL_URL_BASE="${APPIMAGETOOL_URL_BASE:-https://github.com/AppImage/appimagetool/releases/download/continuous}"
+# Pinned AppImage build tools and type-2 runtime. Match the version + sha256
+# verification pattern in scripts/coreelec-targets.sh.
+LINUXDEPLOY_VERSION=1-alpha-20251107-1
+APPIMAGETOOL_VERSION=1.9.1
+RUNTIME_VERSION=20251108
+
+LINUXDEPLOY_URL_BASE="${LINUXDEPLOY_URL_BASE:-https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}}"
+APPIMAGETOOL_URL_BASE="${APPIMAGETOOL_URL_BASE:-https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}}"
+RUNTIME_URL_BASE="${RUNTIME_URL_BASE:-https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}}"
 
 die() {
   echo "error: $*" >&2
@@ -41,7 +47,7 @@ need() {
   command -v "$1" >/dev/null 2>&1 || die "required command '$1' is not installed"
 }
 
-for cmd in cmake g++ pkg-config curl patchelf file strip timeout readelf sudo; do
+for cmd in cmake g++ pkg-config curl patchelf file strip timeout readelf sha256sum sudo; do
   need "$cmd"
 done
 sudo -n true || die "passwordless sudo is required for the minimal-chroot --help smoke test"
@@ -53,8 +59,18 @@ fi
 [[ -n "$LDCONFIG" ]] || die "ldconfig is required to locate shared libraries"
 
 case "$(uname -m)" in
-  x86_64) ARCH=x86_64 ;;
-  aarch64 | arm64) ARCH=aarch64 ;;
+  x86_64)
+    ARCH=x86_64
+    LINUXDEPLOY_SHA256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+    APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+    RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+    ;;
+  aarch64 | arm64)
+    ARCH=aarch64
+    LINUXDEPLOY_SHA256=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
+    APPIMAGETOOL_SHA256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+    RUNTIME_SHA256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    ;;
   *) die "unsupported architecture: $(uname -m) (need x86_64 or aarch64)" ;;
 esac
 export ARCH
@@ -95,17 +111,31 @@ mkdir -p "$TOOLS_DIR" "$DIST_DIR"
 rm -rf "$APPDIR"
 rm -f "$DIST_DIR"/*.AppImage
 
+# download URL DEST SHA256. Keeps DEST if it already matches; re-downloads
+# if missing or mismatched, and verifies the fresh download before moving it
+# into place.
 download() {
-  local name="$1"
-  local url="$2"
-  local dest="$TOOLS_DIR/$name"
-  if [[ -x "$dest" ]]; then
+  local url="$1"
+  local dest="$2"
+  local sha="$3"
+  if [[ -f "$dest" ]] && printf '%s  %s\n' "$sha" "$dest" | sha256sum -c --status; then
     echo "Using cached $dest"
     return 0
   fi
+  if [[ -e "$dest" ]]; then
+    echo "Cached $dest failed sha256 check; re-downloading" >&2
+    rm -f "$dest"
+  fi
   echo "Downloading $url"
-  curl -fsSL --retry 3 --retry-delay 2 -o "$dest.partial" "$url"
-  chmod +x "$dest.partial"
+  mkdir -p "$(dirname "$dest")"
+  curl -fL --retry 5 --retry-delay 3 --retry-all-errors -sS -o "$dest.partial" "$url"
+  if ! printf '%s  %s\n' "$sha" "$dest.partial" | sha256sum -c --status; then
+    echo "error: sha256 mismatch for $url" >&2
+    echo "  expected $sha" >&2
+    echo "  got      $(sha256sum "$dest.partial" | cut -d' ' -f1)" >&2
+    rm -f "$dest.partial"
+    return 1
+  fi
   mv "$dest.partial" "$dest"
 }
 
@@ -284,17 +314,19 @@ smoke_minimal_chroot() {
 # AppImages are extracted instead of FUSE-mounted so CI and containers work.
 export APPIMAGE_EXTRACT_AND_RUN=1
 
-download "linuxdeploy-${ARCH}.AppImage" "${LINUXDEPLOY_URL_BASE}/linuxdeploy-${ARCH}.AppImage"
-download "linuxdeploy-plugin-appimage-${ARCH}.AppImage" "${PLUGIN_URL_BASE}/linuxdeploy-plugin-appimage-${ARCH}.AppImage"
-download "appimagetool-${ARCH}.AppImage" "${APPIMAGETOOL_URL_BASE}/appimagetool-${ARCH}.AppImage"
-export PATH="$TOOLS_DIR:$PATH"
+LINUXDEPLOY="$TOOLS_DIR/linuxdeploy-${LINUXDEPLOY_VERSION}-${ARCH}.AppImage"
+APPIMAGETOOL="$TOOLS_DIR/appimagetool-${APPIMAGETOOL_VERSION}-${ARCH}.AppImage"
+RUNTIME="$TOOLS_DIR/runtime-${RUNTIME_VERSION}-${ARCH}"
+
+download "${LINUXDEPLOY_URL_BASE}/linuxdeploy-${ARCH}.AppImage" "$LINUXDEPLOY" "$LINUXDEPLOY_SHA256"
+chmod +x "$LINUXDEPLOY"
+download "${APPIMAGETOOL_URL_BASE}/appimagetool-${ARCH}.AppImage" "$APPIMAGETOOL" "$APPIMAGETOOL_SHA256"
+chmod +x "$APPIMAGETOOL"
+download "${RUNTIME_URL_BASE}/runtime-${ARCH}" "$RUNTIME" "$RUNTIME_SHA256"
 
 OUTPUT="$DIST_DIR/amlogic-multistream-${VERSION}-${ARCH}.AppImage"
-export LDAI_OUTPUT="$OUTPUT"
-export LDAI_NO_APPSTREAM=1
-unset LDAI_SIGN || true
 
-"$TOOLS_DIR/linuxdeploy-${ARCH}.AppImage" \
+"$LINUXDEPLOY" \
   --appdir "$APPDIR" \
   --executable "$BIN" \
   --desktop-file "$ROOT/packaging/amlogic-multistream.desktop" \
@@ -304,7 +336,7 @@ bundle_excluded_libraries "$APPDIR"
 smoke_minimal_chroot "$APPDIR"
 
 echo "Packing $OUTPUT"
-"$TOOLS_DIR/appimagetool-${ARCH}.AppImage" "$APPDIR" "$OUTPUT"
+"$APPIMAGETOOL" --no-appstream --runtime-file "$RUNTIME" "$APPDIR" "$OUTPUT"
 
 [[ -f "$OUTPUT" ]] || die "appimagetool did not write $OUTPUT"
 chmod +x "$OUTPUT"

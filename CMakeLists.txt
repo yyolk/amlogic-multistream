@@ -107,8 +107,9 @@ endif()
 # generates a local fixture with the ffmpeg CLI and exits 77 when that
 # CLI is missing (ctest SKIP_RETURN_CODE).
 # CI and the devcontainer set AMS_REQUIRE_DECODER_TESTS=1. scripts/run-tests.sh
-# then fails unless ffmpeg_decoder, present_smoke, and stream_player_http are
-# registered and pass. A local run without that variable still skips quietly.
+# then fails unless ffmpeg_decoder, present_smoke, stream_player_http,
+# mqtt_exit_test, and mqtt_reconnect are registered and pass. A local run
+# without that variable still skips quietly.
 if(FFMPEG_FOUND)
     find_program(FFMPEG_CLI ffmpeg)
     add_executable(ffmpeg_decoder_tests
