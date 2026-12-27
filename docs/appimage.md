@@ -11,7 +11,7 @@ There are two kinds of AppImage. The **host smoke** AppImages run on a normal x8
 
 Both workflows run on pull requests and on pushes to `main`. A push to any other branch is built when its pull request is opened. Download an artifact from the workflow run's Artifacts list. GitHub wraps it in a zip, so unzip it once to get the `.AppImage`.
 
-Host build packages are listed in [build.md](build.md). Installing a device AppImage with the Kodi add-on is in [kodi-plugin.md](kodi-plugin.md) and [kodi-addon.md](kodi-addon.md).
+Host build packages are listed in [build.md](build.md). Installing a device AppImage with the Kodi add-on is in [kodi-addon.md](kodi-addon.md).
 
 ## Host smoke AppImages
 
@@ -23,7 +23,7 @@ On your own machine the same script follows `uname -m`:
 ./scripts/build-appimage.sh
 ```
 
-That needs the [build packages](build.md#build-dependencies) plus `curl`, `patchelf`, `binutils`, and `file`. An x86_64 host produces the smoke image. An aarch64 host produces another aarch64 smoke image. Neither is a GS-King X binary: the aarch64 one is linked against Ubuntu's FFmpeg (`libavcodec.so.60` plus the X11 stack below), which CoreELEC 22 does not ship.
+That needs the [build packages](build.md#build-dependencies) plus `curl`, `patchelf`, `binutils`, and `file`. `scripts/build-appimage.sh` also requires passwordless `sudo` (`sudo -n true`) for the minimal-chroot `--help` smoke test. An x86_64 host produces the smoke image. An aarch64 host produces another aarch64 smoke image. Neither is a GS-King X binary: the aarch64 one is linked against Ubuntu's FFmpeg (`libavcodec.so.60` plus the X11 stack below), which CoreELEC 22 does not ship.
 
 Ubuntu's FFmpeg is linked with libX11, VAAPI, VDPAU, and OpenCL. linuxdeploy's excludelist would omit `libX11.so.6` and the libraries behind it (`libxcb`, fontconfig, freetype, harfbuzz, and the rest of that closure), so `--help` fails on a machine that does not have them. `scripts/build-appimage.sh` copies those libraries into the AppDir. The script then runs `--help` in a chroot that only offers glibc, libstdc++, libgcc_s, zlib, and libdrm.
 
@@ -74,4 +74,4 @@ What CI checks for each device AppImage, under qemu-user with the CoreELEC sysro
 
 - The AppImage runtime under the CoreELEC kernel, `launch-coreelec.sh` with that runtime, and the Kodi stop/start handover.
 - Software decode speed on the S922X CPU, and MQTT against a real broker.
-- DRM/KMS output and Amlogic hardware decode. These are not implemented: the device AppImages are built with the default `AMLOGIC_DRM_KMS=OFF`, do not open `/dev/dri`, and decode on the CPU (`isHardware=0`), exactly like the host build.
+- DRM/KMS output and Amlogic hardware decode. The stage-1 `AmlogicAmcodecDecoder` / `AmvideoRenderer` path exists behind `-DAMLOGIC_AMCODEC=ON`, and `DrmRenderer` exists behind `-DAMLOGIC_DRM_KMS=ON`. Device AppImages are built with the default `AMLOGIC_AMCODEC=OFF` and `AMLOGIC_DRM_KMS=OFF`, do not open `/dev/dri` or Amlogic decoders, and decode on the CPU (`isHardware=0`), exactly like the default host build. That path has not been verified on a GS-King X.

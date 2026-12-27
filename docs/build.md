@@ -12,7 +12,9 @@ sudo apt-get install cmake g++ pkg-config \
   libmosquitto-dev libdrm-dev
 ```
 
-The `ffmpeg` CLI is not linked into the player. It is used by `ffmpeg_decoder_tests`, `stream_player_http`, `present_smoke_test`, and by the manual `--url` check in [running.md](running.md) to synthesize a local media fixture. The player target also needs libmosquitto and libdrm. `--url` does not start MQTT. It presents through `SoftwareRenderer` unless `--renderer drm` is set, and the default build does not open DRM.
+The `ffmpeg` CLI is not linked into the player. It is used by `ffmpeg_decoder_tests`, `stream_player_http`, `stream_player_stall`, `present_smoke_test`, `amlogic_amcodec_test` when that target is configured, and by the manual `--url` check in [running.md](running.md) to synthesize a local media fixture. The player target also needs libmosquitto and libdrm. `--url` does not start MQTT. The default `--url` path presents through `SoftwareRenderer`. `--renderer drm` selects `DrmRenderer`, and the default build does not open DRM. `--decoder amlogic` and `--renderer amvideo` need `-DAMLOGIC_AMCODEC=ON`.
+
+CI and `.devcontainer/` also install `ffmpeg`, `mosquitto`, `busybox-static`, and `squashfs-tools`. `.devcontainer/devcontainer.json` sets `AMS_REQUIRE_DECODER_TESTS=1`.
 
 ## Build
 
@@ -30,15 +32,15 @@ ctest --test-dir build --output-on-failure
 
 `stream_player_http` is added with the FFmpeg libraries. It serves one local MPEG-TS file on `127.0.0.1` (no broker) and checks that `StreamPlayer` plus `FfmpegDecoder` present at least one frame, that an unknown restart id does not reopen it, and that `stop` clears the viewport. `stream_player_stall` checks that a blackhole or trickle URL, and a live HLS edge when libx264 is available, does not freeze a healthy neighbor and that closing those decoders returns within 2s.
 
-The `amlogic-multistream` player target is configured only when libavformat, libavcodec, libavutil, libswscale, libmosquitto, and libdrm are all present. `present_smoke_test` is registered with that target. It decodes a local fixture through `--url --render-dir` and checks that `--renderer drm` fails without a GS-King X. `-DAMLOGIC_DRM_KMS=ON` is off in CI.
+When the FFmpeg libraries are present, CMake also adds `amlogic_amcodec_test` (CTest name `amlogic_amcodec`). That binary is compiled with `AMLOGIC_AMCODEC=1` so host CI can exercise `AmlogicAmcodecDecoder` and `AmvideoRenderer` while the player binary keeps `AMLOGIC_AMCODEC=OFF`. `amvideo_renderer_test` (CTest name `amvideo_renderer`) is always registered and does not need FFmpeg.
+
+The `amlogic-multistream` player target is configured only when libavformat, libavcodec, libavutil, libswscale, libmosquitto, and libdrm are all present. `present_smoke_test` is registered with that target. It decodes a local fixture through `--url --render-dir` and checks that `--renderer drm` fails without a GS-King X, and that `--decoder amlogic` and `--renderer amvideo` fail closed when the player was built without `AMLOGIC_AMCODEC`. `-DAMLOGIC_DRM_KMS=ON` and `-DAMLOGIC_AMCODEC=ON` are off in CI.
 
 Pass `-DCMAKE_CXX_COMPILER=g++` when `c++` on the PATH is not g++.
 
-The manual `--url` check that synthesizes the local HLS fixture is in [running.md](running.md).
-
 ## Tests
 
-`layout_engine_tests` is the layout unit-test binary. CTest registers it as `layout_engine`. The same `ctest` run also executes `stream_manager_test`, `mqtt_smoke_test`, `software_renderer_tests`, `stream_player_test`, `scripts/test-ctest-require.sh` (the CI guard that rejects a run where `ffmpeg_decoder`, `present_smoke`, or `stream_player_http` was omitted or skipped), `scripts/test-launch-coreelec.sh` (a stand-in for the CoreELEC launch script: bash, dash, and busybox ash when busybox is installed), and `tests/kodi_addon_test.py` (the Kodi add-on against stub Kodi modules, when `python3` is found). When the FFmpeg libraries are present it also runs `ffmpeg_decoder_tests`, `stream_player_http`, and `stream_player_stall`, and when the player dependencies are present it runs `present_smoke_test`, `mqtt_reconnect`, and `mqtt_exit_test`.
+`layout_engine_tests` is the layout unit-test binary. CTest registers it as `layout_engine`. The same `ctest` run also executes `stream_manager_test`, `mqtt_smoke_test`, `software_renderer_tests` (CTest name `software_renderer`), `stream_player_test`, `amvideo_renderer_test` (CTest name `amvideo_renderer`), `scripts/test-ctest-require.sh` (CTest name `ctest_require`; the CI guard that rejects a run where `ffmpeg_decoder`, `present_smoke`, `stream_player_http`, `mqtt_exit_test`, or `mqtt_reconnect` was omitted or skipped), `scripts/test-launch-coreelec.sh` (CTest name `launch_coreelec`; a stand-in for the CoreELEC launch script: bash, dash, and busybox ash when busybox is installed), and `tests/kodi_addon_test.py` (CTest name `kodi_addon`; the Kodi add-on against stub Kodi modules, when `python3` is found). When the FFmpeg libraries are present it also runs `ffmpeg_decoder_tests` (CTest name `ffmpeg_decoder`), `stream_player_http`, `stream_player_stall`, and `amlogic_amcodec_test` (CTest name `amlogic_amcodec`), and when the player dependencies are present it runs `present_smoke_test` (CTest name `present_smoke`), `mqtt_reconnect`, and `mqtt_exit_test`.
 
 ```bash
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++
@@ -46,11 +48,11 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`./scripts/run-tests.sh` is those three steps. It fails if `layout_engine_tests` is missing from the CTest list, or if any test fails. GitHub Actions sets `AMS_REQUIRE_DECODER_TESTS=1` and runs the script on both the x86_64 and aarch64 runners before packaging. With that variable, the script also fails when `ffmpeg_decoder`, `present_smoke`, or `stream_player_http` is absent from the CTest list or finishes as skipped. Those runners install the dev packages and the `ffmpeg` CLI, then execute the tests natively. A machine without those packages can leave the variable unset and still run whatever CMake registered.
+`./scripts/run-tests.sh` is those three steps. It fails if `layout_engine_tests` is missing from the CTest list, or if any test fails. GitHub Actions sets `AMS_REQUIRE_DECODER_TESTS=1` and runs the script on both the x86_64 and aarch64 runners before packaging. With that variable, the script also fails when `ffmpeg_decoder`, `present_smoke`, `stream_player_http`, `mqtt_exit_test`, or `mqtt_reconnect` is absent from the CTest list or finishes as skipped. Those runners install the dev packages and the `ffmpeg` CLI, then execute the tests natively. A machine without those packages can leave the variable unset and still run whatever CMake registered.
 
 ## Codespaces
 
-`.devcontainer/` is an Ubuntu container with g++, CMake, pkg-config, the FFmpeg development libraries, the `ffmpeg` CLI, libmosquitto, and libdrm. A codespace is the host smoke environment (usually x86_64).
+`.devcontainer/` is an Ubuntu container with g++, CMake, pkg-config, the FFmpeg development libraries, the `ffmpeg` CLI, libmosquitto, libdrm, `mosquitto`, `busybox-static`, and `squashfs-tools`. A codespace is the host smoke environment (usually x86_64). `AMS_REQUIRE_DECODER_TESTS=1` is set in the container environment.
 
 1. On GitHub, choose **Code → Codespaces → Create codespace** on `main` or on a pull request.
 2. After the container is created, `postCreateCommand` runs `scripts/run-tests.sh`. The creation log includes the CTest result, and `build/` is ready.

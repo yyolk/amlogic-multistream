@@ -8,4 +8,4 @@ CI runs `scripts/test-launch-coreelec.sh` with a stand-in runtime, and again aga
 
 Put the device AppImage for the box's CoreELEC line at `/storage/amlogic-multistream` before running it: `coreelec21-ng-armv7hf` on CoreELEC 21 Amlogic-ng, `coreelec22-no-aarch64` on CoreELEC 22 Amlogic-no. The host smoke artifacts are the wrong binaries for that path. Which artifact matches which line is in [appimage.md](appimage.md).
 
-The Kodi add-on starts this same script as a transient systemd unit. Packaging and install commands from the former README section are in [kodi-plugin.md](kodi-plugin.md). Settings, zip install, and host-only checks are in [kodi-addon.md](kodi-addon.md).
+The Kodi add-on starts this same script as a transient systemd unit. Packaging, install, settings, and host-only checks are in [kodi-addon.md](kodi-addon.md).

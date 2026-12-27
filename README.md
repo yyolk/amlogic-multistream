@@ -10,16 +10,16 @@ The minimum product floor is at least **2×2 (4 concurrent hardware-accelerated 
 
 ## Status
 
-Grid layout selection is implemented and unit-tested. Without `--url`, the process connects to an MQTT broker, keeps an in-memory stream table, and while `start` / `play` is set software-decodes each visible `http://` or `https://` stream. The default decoder is `FfmpegDecoder` on the CPU (`isHardware()` false). The default presenter is `SoftwareRenderer`: it letterboxes frames into layout cells and does not open `/dev/dri`.
+Grid layout selection is implemented and unit-tested. Without `--url`, the process connects to an MQTT broker, keeps an in-memory stream table, and while `start` / `play` is set decodes each visible `http://` or `https://` stream. The default decoder is `FfmpegDecoder` on the CPU (`isHardware()` false). The default presenter is `SoftwareRenderer`: it letterboxes frames into layout cells and does not open `/dev/dri`.
 
-`DrmRenderer` and Amlogic hardware decode **require GS-King X / CoreELEC**. The default build does not open DRM/KMS devices. Software mode does not drive HDMI, so a CoreELEC launch currently stops Kodi and shows no player picture until a display backend exists. Decode, layout, and render detail is in [docs/architecture.md](docs/architecture.md).
+A stage-1 Amlogic path exists behind CMake option `AMLOGIC_AMCODEC` (default OFF): `AmlogicAmcodecDecoder` and `AmvideoRenderer`. `--url` accepts `--decoder software|amlogic` and `--renderer software|drm|amvideo`. MQTT accepts `--decoder software|amlogic` and `--renderer software|amvideo` when that option is on. `DrmRenderer` stays behind `AMLOGIC_DRM_KMS` (default OFF). Device AppImages and the default build keep both options off. The Amlogic path **requires GS-King X / CoreELEC** and has not been verified on a device. Software mode does not drive HDMI, so a CoreELEC launch currently stops Kodi and shows no player picture until a display backend exists. Decode, layout, and render detail is in [docs/architecture.md](docs/architecture.md).
 
 ## Build and try
 
 Debian/Ubuntu packages, CMake, CTest, and Codespaces are in [docs/build.md](docs/build.md). A short host build:
 
 ```bash
-sudo apt-get install cmake g++ pkg-config \
+sudo apt-get install cmake g++ pkg-config ffmpeg \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
   libmosquitto-dev libdrm-dev
 
@@ -28,7 +28,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`--url` demuxes and software-decodes one input, presents each frame with `SoftwareRenderer`, and exits. It does not start MQTT and does not open `/dev/dri`. A generated local playlist:
+`--url` demuxes and software-decodes one input, presents each frame with `SoftwareRenderer`, and exits. It does not start MQTT and does not open `/dev/dri`. The fixture command below needs the `ffmpeg` CLI. A generated local playlist:
 
 ```bash
 mkdir -p /tmp/hls-poc
@@ -54,7 +54,6 @@ Expect exit status 0, `isHardware=0`, and `Presenter software`. The full manual 
 | AppImage packaging | [docs/appimage.md](docs/appimage.md) |
 | Launch on CoreELEC | [docs/coreelec.md](docs/coreelec.md) |
 | Kodi add-on | [docs/kodi-addon.md](docs/kodi-addon.md) |
-| Kodi plugin install | [docs/kodi-plugin.md](docs/kodi-plugin.md) |
 | Docs index | [docs/README.md](docs/README.md) |
 
 `docs/research/` holds Amlogic hardware-decode research notes.
