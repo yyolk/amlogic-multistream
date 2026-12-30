@@ -1,0 +1,56 @@
+site_name: amlogic-multistream
+site_url: https://yyolk.github.io/amlogic-multistream/
+site_description: Multi-stream HLS viewer for Amlogic S922X (GS-King X / CoreELEC).
+docs_dir: docs
+site_dir: site
+
+repo_url: https://github.com/yyolk/amlogic-multistream
+repo_name: yyolk/amlogic-multistream
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - content.action.edit
+    - content.action.view
+
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+      # Match GitHub heading IDs so the same Markdown anchors work on github.com
+      # and on the published site. Default MkDocs slugs collapse punctuation
+      # differently (for example around " / " and em dashes).
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+
+nav:
+  - Home: README.md
+  - Overview: overview.md
+  - Architecture: architecture.md
+  - Build: build.md
+  - Running: running.md
+  - MQTT: mqtt.md
+  - AppImage: appimage.md
+  - CoreELEC: coreelec.md
+  - Kodi add-on: kodi-addon.md
+  - Research:
+      - Synthesis: research/amlogic-hw-decode-SYNTHESIS.md
+      - Backend design: research/amlogic-hw-decode-backend-design.md
+      - CE21 vs CE22: research/amlogic-hw-decode-ce21-vs-ce22.md
+      - Code examples: research/amlogic-hw-decode-code-examples.md
+      - CoreELEC and Kodi: research/amlogic-hw-decode-coreelec-kodi.md
+      - DRM/KMS: research/amlogic-hw-decode-drm-kms.md
+      - FFmpeg: research/amlogic-hw-decode-ffmpeg.md
+      - meson-vdec: research/amlogic-hw-decode-meson-vdec.md
+      - Multi-stream limits: research/amlogic-hw-decode-multistream-limits.md
+      - V4L2: research/amlogic-hw-decode-v4l2.md
+      - Vendor SDK: research/amlogic-hw-decode-vendor-sdk.md
+      - libamcodec / AMLCodec: research/amlogic-libamcodec-amlcodec.md

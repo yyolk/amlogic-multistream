@@ -5,7 +5,7 @@
 - **Scope:** 1–9 concurrent hardware-decoded streams on a Beelink GS-King X
   (Amlogic S922X-H, device tree `g12b_s922x_beelink_gs_king_x`, 4 GB RAM)
   running CoreELEC 21 Amlogic-ng or CoreELEC 22 Amlogic-no, as in the two
-  device AppImages described in the [README](../../README.md)
+  device AppImages described in the [README](https://github.com/yyolk/amlogic-multistream/blob/main/README.md)
 - **Deliverable relation:** research only. No source, build, or packaging
   change in this project follows from this document until the on-device
   validation plan in §9 has been run on a GS-King X.

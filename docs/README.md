@@ -1,6 +1,13 @@
 # Documentation
 
-Start with the [project README](../README.md), then open the topic that matches the job.
+Start with the [project README](https://github.com/yyolk/amlogic-multistream/blob/main/README.md), then open the topic that matches the job.
+
+These pages are published at [yyolk.github.io/amlogic-multistream](https://yyolk.github.io/amlogic-multistream/). To preview the site locally:
+
+```bash
+pip install -r docs/requirements.txt
+mkdocs serve
+```
 
 | Page | What it covers |
 | --- | --- |

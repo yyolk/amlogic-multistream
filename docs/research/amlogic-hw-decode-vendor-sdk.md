@@ -46,7 +46,7 @@ code rather than prose, the file path inside the repo is given.
   autoloads the `.ko` (DT node present on G12B / GS-King X) but the 32-bit
   userspace compat ioctl wrapper skips `v4l2_compat_ioctl32`. CE22's load
   script still `modprobe -q amvdec_ports`, but the module is **not built**
-  (`CONFIG_AMLOGIC_MEDIA_V4L_DEC` unset). Verdict in [§7](#7-path-3-vendor-v4l2--amvdec_ports--stock-coreelec-gono-go):
+  (`CONFIG_AMLOGIC_MEDIA_V4L_DEC` unset). Verdict in [§7](#7-path-3--vendor-v4l2--amvdec_ports-stock-coreelec-gono-go):
   **no-go for direct vendor V4L2; must use libamcodec on stock CoreELEC.**
 - Mainline (LibreELEC `AMLGX`) covers the GS-King X with
   `meson-g12b-gsking-x.dts`, DRM/KMS (`CONFIG_DRM_MESON`), and the staging
@@ -488,7 +488,7 @@ Decode API options for a hardware `DecoderBackend`, in order of fit:
    stream and a per-instance VFM map (`vdec.<fmt>.NN → ppmgr → amvideo`).
    H.264/H.265/VP9 all supported — matches HLS content best.
 2. **FFmpeg `*_v4l2m2m` against vendor `aml-vcodec-dec` (`/dev/video26`).**
-   **No-go on stock CoreELEC** — see [§7](#7-path-3-vendor-v4l2--amvdec_ports--stock-coreelec-gono-go).
+   **No-go on stock CoreELEC** — see [§7](#7-path-3--vendor-v4l2--amvdec_ports-stock-coreelec-gono-go).
    CE22 does not package the module. CE21 packages it but 32-bit compat is
    broken-by-construction for standard V4L2 structs. Only becomes interesting
    with a rebuilt `media_modules-aml` (`CONFIG_AMLOGIC_MEDIA_V4L_DEC=m`) and
