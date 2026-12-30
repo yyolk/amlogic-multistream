@@ -44,6 +44,8 @@ Expect exit status 0, `isHardware=0`, and `Presenter software`. The full manual 
 
 ## Documentation
 
+The docs are published at [yyolk.github.io/amlogic-multistream](https://yyolk.github.io/amlogic-multistream/).
+
 | Topic | Page |
 | --- | --- |
 | Goals and milestones | [docs/overview.md](docs/overview.md) |

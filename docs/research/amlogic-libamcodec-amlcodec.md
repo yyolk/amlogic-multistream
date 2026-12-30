@@ -254,14 +254,14 @@ CE22 still selects `libamcodec` for Amlogic-no. The first-draft note that “Kod
 
 ## 6. DecoderBackend sketch (no code)
 
-Our surface is `DecoderBackend` in [`src/decoder_backend.h`](../../src/decoder_backend.h): `open` / `close` / `isHardware` / `abort` / `readFrame`. Quiesce is `StreamPlayer::closeAll` + `drain` + `exitIfBusy` ([`src/stream_player.h`](../../src/stream_player.h)), not a virtual.
+Our surface is `DecoderBackend` in [`src/decoder_backend.h`](https://github.com/yyolk/amlogic-multistream/blob/main/src/decoder_backend.h): `open` / `close` / `isHardware` / `abort` / `readFrame`. Quiesce is `StreamPlayer::closeAll` + `drain` + `exitIfBusy` ([`src/stream_player.h`](https://github.com/yyolk/amlogic-multistream/blob/main/src/stream_player.h)), not a virtual.
 
 | Our method | Kodi analog | 1:1? | Notes |
 | --- | --- | --- | --- |
 | `open(url)` | FFmpeg demux **plus** `Open` + lazy `OpenDecoder` | **no** | AMLCodec takes `CDVDStreamInfo` (codec, size, fps, extradata), not a URL. Keep demux in `FfmpegDecoder` (or a thin demuxer) and hand Annex-B NALs to a new hw backend. |
 | `readFrame(DecodedFrame&)` | `GetPicture` + `DequeueBuffer` | **no** for YUV | Overlay path should leave the default `false` / zeroed frame and signal “presented in hardware” another way. A CPU `DecodedFrame` needs `/dev/amvideocap0` or ion export (neither is multi-stream ready). |
 | `close()` | `CDVDVideoCodecAmlogic::Close` → `CloseDecoder` → `CloseAmlVideo` | **yes**, on the session thread | Must `ReleaseFrame` outstanding indexes first. Safe to call after failed `open` only if `OpenAmlVideo` / `codec_init` success is tracked separately. |
-| `isHardware()` | `SetVideoDecoderName(..., true)` | **yes** | Always `true`. Today `StreamPlayer` **closes** a backend that reports hardware ([stream_player.h:37](../../src/stream_player.h)). That gate must change before this backend is wired. |
+| `isHardware()` | `SetVideoDecoderName(..., true)` | **yes** | Always `true`. Today `StreamPlayer` **closes** a backend that reports hardware ([stream_player.h:37](https://github.com/yyolk/amlogic-multistream/blob/main/src/stream_player.h#L37)). That gate must change before this backend is wired. |
 | `abort()` | *(none)* | **no** | Latch only. Do not `codec_close` here. Optional: set a flag that makes `AddData` skip `codec_write` and makes `GetPicture` return immediately. Hung `codec_write`/`codec_close` stay on the reaper until `kExitJoinDeadline` then `_exit`. |
 | Quiesce (`closeAll`/`drain`) | player stop + `CloseDecoder` | **partial** | Same shape as software: abort → reaper → join → `close()` on the worker. Extra rule: one process-global hw lock until SessionID / `/dev/video10` sharing is **\*verify\***’d. Restart of the same id waits for `codec_close` to finish, not just `abort()`. |
 
